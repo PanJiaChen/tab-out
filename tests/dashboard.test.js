@@ -73,10 +73,17 @@ async function loadDashboard({ tabs: initialTabs, deferred = [] }) {
   let tabs = initialTabs.map(item => ({ ...item }));
   let nextTabId = Math.max(0, ...tabs.map(item => item.id)) + 1;
   const storage = { deferred: structuredClone(deferred) };
+  const tabListeners = {};
+  const tabEvents = Object.fromEntries(['onUpdated', 'onCreated', 'onRemoved', 'onReplaced', 'onMoved', 'onAttached']
+    .map(name => [name, { addListener: listener => { tabListeners[name] = listener; } }]));
   const chrome = {
     runtime: { id: 'tab-out-test' },
     tabs: {
-      query: vi.fn(async () => tabs.map(item => ({ ...item }))),
+      ...tabEvents,
+      query: vi.fn(async ({ audible, muted } = {}) => tabs.filter(item =>
+        (audible === undefined || Boolean(item.audible) === audible) &&
+        (muted === undefined || Boolean(item.mutedInfo?.muted) === muted)
+      ).map(item => ({ ...item }))),
       discard: vi.fn(async () => {}),
       remove: vi.fn(async tabIds => {
         const ids = Array.isArray(tabIds) ? tabIds : [tabIds];
@@ -131,6 +138,7 @@ async function loadDashboard({ tabs: initialTabs, deferred = [] }) {
     audioContext,
     chrome,
     storage,
+    tabListeners,
     document: dom.window.document,
     setTabs(nextTabs) {
       tabs = nextTabs.map(item => ({ ...item }));
@@ -417,6 +425,70 @@ describe('new tab dashboard seam', () => {
     trigger.dispatchEvent(new document.defaultView.Event('mousedown', { bubbles: true, cancelable: true }));
 
     expect(search.matches(':focus')).toBe(true);
+  });
+});
+
+describe('Now playing', () => {
+  const player = tab({ id: 10, title: 'Radio', url: 'https://radio.test/live', index: 0, audible: true });
+
+  test('shows each audible, unmuted copy and focuses the chosen tab and window', async () => {
+    const { document, chrome } = await loadDashboard({ tabs: [
+      player,
+      { ...player, id: 11, windowId: 2, index: 2 },
+      { ...player, id: 12, title: 'Muted radio', mutedInfo: { muted: true } },
+      { ...player, id: 13, title: 'Paused radio', audible: false },
+    ] });
+    const strip = within(document.body).getByRole('region', { name: 'Now playing' });
+    const buttons = within(strip).getAllByRole('button');
+    expect(buttons.map(button => button.textContent)).toEqual(['Radio · Window 1 · Tab 1', 'Radio · Window 2 · Tab 3']);
+    fireEvent.click(buttons[1]);
+    await flushAsyncWork();
+    expect(chrome.tabs.update).toHaveBeenCalledExactlyOnceWith(11, { active: true });
+    expect(chrome.windows.update).toHaveBeenCalledExactlyOnceWith(2, { focused: true });
+  });
+
+  test('tracks playback, title, mute and close events without losing focus on a continuing source', async () => {
+    const { document, setTabs, tabListeners } = await loadDashboard({ tabs: [] });
+    const strip = document.getElementById('playingTabs');
+    expect(strip.hidden).toBe(true);
+
+    async function change(patch) {
+      const changed = { ...player, ...patch };
+      setTabs([changed]);
+      tabListeners.onUpdated(player.id, patch, changed);
+      await flushAsyncWork();
+    }
+    await change({ audible: true });
+    const button = within(strip).getByRole('button', { name: 'Radio' });
+    button.focus();
+    await change({ title: 'Next track' });
+    expect(within(strip).getByRole('button', { name: 'Next track' })).toBe(button);
+    expect(document.activeElement).toBe(button);
+    await change({ mutedInfo: { muted: true } });
+    expect(strip.hidden).toBe(true);
+    await change({ mutedInfo: { muted: false } });
+    expect(strip.hidden).toBe(false);
+    await change({ audible: false });
+    expect(strip.hidden).toBe(true);
+    await change({ audible: true });
+    setTabs([]);
+    tabListeners.onRemoved(player.id, { windowId: 1 });
+    await flushAsyncWork();
+    expect(strip.hidden).toBe(true);
+    expect(strip.querySelector('button')).toBeNull();
+  });
+
+  test('ignores a stale audio query when a source is replaced mid-refresh', async () => {
+    const { chrome, document, setTabs, tabListeners } = await loadDashboard({ tabs: [] });
+    let resolveFirst;
+    chrome.tabs.query.mockImplementationOnce(() => new Promise(resolve => { resolveFirst = resolve; }));
+    tabListeners.onUpdated(player.id, { audible: true }, player);
+    setTabs([{ ...player, id: 20, title: 'Replacement' }]);
+    tabListeners.onReplaced(20, player.id);
+    resolveFirst([player]);
+    await flushAsyncWork();
+    const strip = document.getElementById('playingTabs');
+    expect(within(strip).getAllByRole('button').map(button => button.dataset.tabId)).toEqual(['20']);
   });
 });
 

@@ -216,6 +216,77 @@ async function fetchOpenTabs() {
   }
 }
 
+function renderPlayingTabs(tabs) {
+  const list = document.getElementById('playingTabList');
+  const existing = new Map(Array.from(list.children, button => [Number(button.dataset.tabId), button]));
+  const windowIds = [...new Set(tabs.map(tab => tab.windowId))];
+  const titles = tabs.map(tab => tab.title || tab.url || 'Untitled tab');
+  const titleCounts = new Map();
+  for (const title of titles) titleCounts.set(title, (titleCounts.get(title) || 0) + 1);
+
+  tabs.forEach((tab, index) => {
+    let button = existing.get(tab.id);
+    if (!button) {
+      button = document.createElement('button');
+      button.type = 'button';
+      button.dataset.action = 'focus-playing-tab';
+      button.dataset.tabId = tab.id;
+      list.append(button);
+    }
+    existing.delete(tab.id);
+    const title = titles[index];
+    const label = titleCounts.get(title) > 1
+      ? `${title} · Window ${windowIds.indexOf(tab.windowId) + 1} · Tab ${tab.index + 1}`
+      : title;
+    if (button.textContent !== label) {
+      button.textContent = label;
+      button.title = label;
+    }
+  });
+  for (const button of existing.values()) button.remove();
+  document.getElementById('playingTabs').hidden = tabs.length === 0;
+}
+
+function watchPlayingTabs() {
+  const api = globalThis.chrome?.tabs;
+  if (!api) return;
+
+  let revision = 0;
+  let pending = false;
+  async function refresh() {
+    revision++;
+    if (pending || document.hidden) return;
+    pending = true;
+    try {
+      // Coalesce events that arrive during a query and discard the stale snapshot.
+      while (!document.hidden) {
+        const requested = revision;
+        const tabs = await api.query({ audible: true, muted: false }).catch(() => []);
+        if (requested !== revision) continue;
+        renderPlayingTabs(tabs);
+        break;
+      }
+    } finally {
+      pending = false;
+    }
+  }
+
+  api.onUpdated.addListener((_id, change, tab) => {
+    if ('audible' in change || 'mutedInfo' in change || (tab.audible && ('title' in change || 'url' in change))) refresh();
+  });
+  // Positions disambiguate matching titles, including after a tab moves between windows.
+  for (const event of [api.onCreated, api.onRemoved, api.onReplaced, api.onMoved, api.onAttached]) {
+    event.addListener(refresh);
+  }
+  document.addEventListener('visibilitychange', refresh);
+  refresh();
+}
+
+async function focusTabById(tabId) {
+  const tab = await chrome.tabs.update(tabId, { active: true });
+  await chrome.windows.update(tab.windowId, { focused: true });
+}
+
 /**
  * focusTab(url)
  *
@@ -245,8 +316,7 @@ async function focusTab(url) {
 
   // Prefer a match in a different window so it actually switches windows
   const match = matches.find(t => t.windowId !== currentWindow.id) || matches[0];
-  await chrome.tabs.update(match.id, { active: true });
-  await chrome.windows.update(match.windowId, { focused: true });
+  await focusTabById(match.id);
 }
 
 /**
@@ -2191,8 +2261,7 @@ document.addEventListener('click', async (e) => {
       const tabs = await chrome.tabs.query({});
       const target = tabs.find(tab => tab.id === candidate.id && tab.url === candidate.url);
       if (!target) throw new Error('This tab has changed or closed. Refresh Tab Out to update the list.');
-      await chrome.tabs.update(target.id, { active: true });
-      await chrome.windows.update(target.windowId, { focused: true });
+      await focusTabById(target.id);
     } catch (error) {
       candidate.error = error.message || 'Could not open this tab. Try again.';
       renderNeedsReviewMount();
@@ -2283,6 +2352,15 @@ document.addEventListener('click', async (e) => {
   }
 
   // ---- Focus a specific tab ----
+  if (action === 'focus-playing-tab') {
+    try {
+      await focusTabById(Number(actionEl.dataset.tabId));
+    } catch {
+      showToast('Could not switch to this tab');
+    }
+    return;
+  }
+
   if (action === 'focus-tab') {
     const tabUrl = actionEl.dataset.tabUrl;
     if (tabUrl) await focusTab(tabUrl);
@@ -2510,4 +2588,5 @@ document.addEventListener('input', async (e) => {
 /* ----------------------------------------------------------------
    INITIALIZE
    ---------------------------------------------------------------- */
+watchPlayingTabs();
 renderDashboard();
