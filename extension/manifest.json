@@ -3,7 +3,7 @@
   "name": "Tab Out",
   "version": "1.1.0",
   "description": "Keep tabs on your tabs. Group open tabs by domain and sleep eligible inactive tabs to free memory.",
-  "permissions": ["tabs", "activeTab", "storage", "system.memory"],
+  "permissions": ["tabs", "activeTab", "storage", "system.memory", "favicon"],
   "chrome_url_overrides": { "newtab": "index.html" },
   "background": { "service_worker": "background.js" },
   "action": {
