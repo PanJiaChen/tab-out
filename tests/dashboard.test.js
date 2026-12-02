@@ -77,7 +77,7 @@ async function loadDashboard({ tabs: initialTabs, deferred = [] }) {
   const tabEvents = Object.fromEntries(['onUpdated', 'onCreated', 'onRemoved', 'onReplaced', 'onMoved', 'onAttached']
     .map(name => [name, { addListener: listener => { tabListeners[name] = listener; } }]));
   const chrome = {
-    runtime: { id: 'tab-out-test' },
+    runtime: { id: 'tab-out-test', getURL: path => new URL(path, extensionUrl).href },
     tabs: {
       ...tabEvents,
       query: vi.fn(async ({ audible, muted } = {}) => tabs.filter(item =>
@@ -175,6 +175,29 @@ describe('new tab dashboard seam', () => {
     expect(page.getByText('Later reading')).toBeTruthy();
     expect(page.getByText('75.0% used')).toBeTruthy();
     expect(page.getByRole('button', { name: /Sleep 1 inactive tab/i })).toBeTruthy();
+  });
+
+  test('renders open and saved favicons only through the local extension endpoint', async () => {
+    const openUrl = 'https://alpha.test/article?mode=preview&variant=b#top';
+    const savedUrl = 'https://later.test/read';
+    const { document } = await loadDashboard({
+      tabs: [tab({ id: 1, url: openUrl, title: 'Alpha article' })],
+      deferred: [{ id: 'saved-1', url: savedUrl, title: 'Later reading',
+        savedAt: reviewNow.toISOString(), completed: false, dismissed: false }],
+    });
+
+    for (const [selector, pageUrl] of [
+      ['.chip-favicon', openUrl],
+      ['.deferred-title img', savedUrl],
+    ]) {
+      const src = new URL(document.querySelector(selector).getAttribute('src'));
+      expect(src.protocol).toBe('chrome-extension:');
+      expect(src.host).toBe('tab-out-test');
+      expect(src.pathname).toBe('/_favicon/');
+      expect(src.searchParams.get('pageUrl')).toBe(pageUrl);
+      expect(src.searchParams.get('size')).toBe('16');
+    }
+    expect(document.querySelector('link[href^="https://"]')).toBeNull();
   });
 
   test('opens a duplicate review dialog and lets the user close one extra tab at a time', async () => {

@@ -1568,6 +1568,20 @@ function renderTabStateBar(tab) {
   return `<span class="chip-state-bar chip-state-${tone}" title="${escapeHtml(title)}" aria-label="${escapeHtml(title)}"></span>`;
 }
 
+// Chrome serves cached icons (or its default icon) from the extension origin.
+function localFaviconUrl(pageUrl) {
+  try {
+    const page = new URL(pageUrl);
+    if (page.protocol !== 'https:' && page.protocol !== 'http:') return '';
+    const icon = new URL(chrome.runtime.getURL('/_favicon/'));
+    icon.searchParams.set('pageUrl', page.href);
+    icon.searchParams.set('size', '16');
+    return icon.href;
+  } catch {
+    return '';
+  }
+}
+
 function renderTabChip(tab, groupDomain, urlCounts = {}, { showDomain = false } = {}) {
   let label = cleanTitle(smartTitle(stripTitleNoise(tab.title || ''), tab.url), groupDomain || '');
   // For localhost tabs, prepend port number so you can tell projects apart
@@ -1591,14 +1605,14 @@ function renderTabChip(tab, groupDomain, urlCounts = {}, { showDomain = false } 
   const safeTitle = escapeHtml(label);
   let domain = '';
   try { domain = new URL(tab.url).hostname; } catch {}
-  const faviconUrl = domain ? `https://www.google.com/s2/favicons?domain=${domain}&sz=16` : '';
+  const faviconUrl = localFaviconUrl(tab.url);
   const domainMeta = showDomain && domain
     ? `<span class="chip-domain">${escapeHtml(friendlyDomain(domain) || domain)}</span>`
     : '';
 
   return `<div class="${classes}" data-action="focus-tab" data-tab-id="${safeTabId}" data-tab-url="${safeUrl}" title="${safeTitle}">
     <span class="chip-state-stack">
-      ${faviconUrl ? `<img class="chip-favicon" src="${faviconUrl}" alt="" onerror="this.style.display='none'">` : ''}
+      ${faviconUrl ? `<img class="chip-favicon" src="${escapeHtml(faviconUrl)}" alt="">` : ''}
       ${renderTabStateBar(tab)}
     </span>
     <span class="chip-title-block">
@@ -1969,7 +1983,7 @@ function savedLinkUrl(url) {
 function renderDeferredItem(item) {
   let domain = '';
   try { domain = new URL(item.url).hostname.replace(/^www\./, ''); } catch {}
-  const faviconUrl = `https://www.google.com/s2/favicons?domain=${domain}&sz=16`;
+  const faviconUrl = localFaviconUrl(item.url);
   const ago = timeAgo(item.savedAt);
 
   return `
@@ -1977,7 +1991,7 @@ function renderDeferredItem(item) {
       <input type="checkbox" class="deferred-checkbox" data-action="check-deferred" data-deferred-id="${escapeHtml(item.id)}">
       <div class="deferred-info">
         <a href="${savedLinkUrl(item.url)}" target="_blank" rel="noopener" class="deferred-title" title="${escapeHtml(item.title || '')}">
-          <img src="${escapeHtml(faviconUrl)}" alt="" style="width:14px;height:14px;vertical-align:-2px;margin-right:4px">${escapeHtml(item.title || item.url)}
+          ${faviconUrl ? `<img src="${escapeHtml(faviconUrl)}" alt="" style="width:14px;height:14px;vertical-align:-2px;margin-right:4px">` : ''}${escapeHtml(item.title || item.url)}
         </a>
         <div class="deferred-meta">
           <span>${escapeHtml(domain)}</span>
