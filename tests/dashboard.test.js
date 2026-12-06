@@ -84,6 +84,11 @@ async function loadDashboard({ tabs: initialTabs, deferred = [] }) {
         (audible === undefined || Boolean(item.audible) === audible) &&
         (muted === undefined || Boolean(item.mutedInfo?.muted) === muted)
       ).map(item => ({ ...item }))),
+      get: vi.fn(async id => {
+        const current = tabs.find(item => item.id === id);
+        if (!current) throw new Error('No tab with that ID');
+        return { ...current };
+      }),
       discard: vi.fn(async () => {}),
       remove: vi.fn(async tabIds => {
         const ids = Array.isArray(tabIds) ? tabIds : [tabIds];
@@ -424,6 +429,76 @@ describe('new tab dashboard seam', () => {
 
     expect(page.getByText('Symphony Test')).toBeTruthy();
     expect(page.getByText('Other Test')).toBeTruthy();
+  });
+
+  const duplicateUrl = 'https://example.test/duplicate-search';
+  const firstCopy = tab({ id: 101, url: duplicateUrl, title: 'First copy', windowId: 1 });
+  const secondCopy = tab({ id: 202, url: duplicateUrl, title: 'Second copy', windowId: 2 });
+
+  function findSearchCopy(document, id) {
+    fireEvent.input(document.getElementById('tabSearch'), { target: { value: 'duplicate-search' } });
+    return document.querySelector(`.search-results-card .page-chip[data-tab-id="${id}"]`);
+  }
+
+  test('focuses the selected same-URL search result in the current window', async () => {
+    const { document, chrome } = await loadDashboard({ tabs: [firstCopy, secondCopy] });
+    fireEvent.click(findSearchCopy(document, firstCopy.id));
+    await flushAsyncWork();
+
+    expect(chrome.tabs.update.mock.calls).toEqual([[firstCopy.id, { active: true }]]);
+    expect(chrome.windows.update).toHaveBeenCalledWith(firstCopy.windowId, { focused: true });
+  });
+
+  test('closes only the selected same-URL search result', async () => {
+    const { document, chrome } = await loadDashboard({ tabs: [firstCopy, secondCopy] });
+    fireEvent.click(findSearchCopy(document, secondCopy.id).querySelector('.chip-close'));
+    await flushAsyncWork();
+
+    expect(chrome.tabs.remove.mock.calls).toEqual([[secondCopy.id]]);
+    expect(document.querySelector(`.search-results-card [data-tab-id="${firstCopy.id}"]`)).toBeTruthy();
+  });
+
+  test('saves a search result by URL but closes only the selected copy', async () => {
+    const { document, chrome, storage } = await loadDashboard({ tabs: [firstCopy, secondCopy] });
+    fireEvent.click(findSearchCopy(document, secondCopy.id).querySelector('.chip-save'));
+    await flushAsyncWork();
+    fireEvent.click(findSearchCopy(document, firstCopy.id).querySelector('.chip-save'));
+    await flushAsyncWork();
+
+    expect(chrome.tabs.remove.mock.calls).toEqual([[secondCopy.id], [firstCopy.id]]);
+    expect(storage.deferred.map(({ url }) => url)).toEqual([duplicateUrl]);
+  });
+
+  test.each([
+    ['closed', '.chip-close', null],
+    ['navigated', '.chip-close', { url: 'https://example.test/different' }],
+    ['navigating', '.chip-close', { pendingUrl: 'https://example.test/different' }],
+    ['closed', '.chip-save', null],
+  ])('refreshes instead of acting when the selected search result has %s (%s)', async (_status, action, change) => {
+    const { document, chrome, setTabs, storage } = await loadDashboard({ tabs: [firstCopy, secondCopy] });
+    const button = findSearchCopy(document, secondCopy.id).querySelector(action);
+    setTabs(change ? [firstCopy, { ...secondCopy, ...change }] : [firstCopy]);
+    fireEvent.click(button);
+    await flushAsyncWork();
+
+    expect(chrome.tabs.remove).not.toHaveBeenCalled();
+    expect(storage.deferred).toEqual([]);
+    expect(document.body.textContent).toContain('This tab changed or closed');
+  });
+
+  test('does not close a search result that navigates during the save', async () => {
+    const { document, chrome, setTabs, storage } = await loadDashboard({ tabs: [firstCopy, secondCopy] });
+    chrome.storage.local.set.mockImplementationOnce(async patch => {
+      Object.assign(storage, structuredClone(patch));
+      setTabs([firstCopy, { ...secondCopy, url: 'https://example.test/different' }]);
+    });
+
+    fireEvent.click(findSearchCopy(document, secondCopy.id).querySelector('.chip-save'));
+    await flushAsyncWork();
+
+    expect(chrome.tabs.remove).not.toHaveBeenCalled();
+    expect(storage.deferred.map(({ url }) => url)).toEqual([duplicateUrl]);
+    expect(document.getElementById('toastText').textContent).toBe('Saved for later; this tab changed or closed');
   });
 
   test('Ctrl+K focuses Tab Search when the user is not already typing', async () => {

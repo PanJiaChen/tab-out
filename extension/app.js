@@ -2214,12 +2214,83 @@ document.addEventListener('input', (e) => {
   renderOpenTabsView();
 });
 
+async function getLiveSearchTab(tabId, url) {
+  if (!Number.isInteger(tabId) || tabId < 0 || !url) return null;
+  try {
+    const tab = await chrome.tabs.get(tabId);
+    // A navigation in progress can still report the old committed URL.
+    return tab.url === url && (!tab.pendingUrl || tab.pendingUrl === url) ? tab : null;
+  } catch {
+    return null;
+  }
+}
+
+async function handleSearchTabAction(action, chip, actionEl) {
+  const tabId = chip.dataset.tabId ? Number(chip.dataset.tabId) : NaN;
+  const url = chip.dataset.tabUrl;
+  const refreshWithToast = async message => {
+    await renderStaticDashboard();
+    showToast(message);
+  };
+
+  if (!await getLiveSearchTab(tabId, url)) {
+    await refreshWithToast('This tab changed or closed');
+    return;
+  }
+
+  if (action === 'focus-tab') {
+    try {
+      await focusTabById(tabId);
+    } catch {
+      await refreshWithToast('Could not switch to this tab');
+    }
+    return;
+  }
+
+  const saving = action === 'defer-single-tab';
+  if (saving) {
+    try {
+      await saveTabForLater({ url, title: actionEl.dataset.tabTitle || url });
+    } catch {
+      showToast('Failed to save tab');
+      return;
+    }
+
+    // The selected tab may have navigated while the saved-list write was pending.
+    if (!await getLiveSearchTab(tabId, url)) {
+      await refreshWithToast('Saved for later; this tab changed or closed');
+      return;
+    }
+  }
+
+  try {
+    await chrome.tabs.remove(tabId);
+  } catch {
+    await refreshWithToast(saving ? 'Saved for later; could not close this tab' : 'Could not close this tab');
+    return;
+  }
+
+  if (!saving) {
+    const rect = chip.getBoundingClientRect();
+    shootConfetti(rect.left + rect.width / 2, rect.top + rect.height / 2);
+    playCloseSound();
+  }
+  await refreshWithToast(saving ? 'Saved for later' : 'Tab closed');
+}
+
 document.addEventListener('click', async (e) => {
   // Walk up the DOM to find the nearest element with data-action
   const actionEl = e.target.closest('[data-action]');
   if (!actionEl) return;
 
   const action = actionEl.dataset.action;
+
+  // Search renders individual tabs; grouped cards retain their URL-level actions.
+  const searchChip = actionEl.closest('.search-results-card .page-chip');
+  if (searchChip && ['focus-tab', 'close-single-tab', 'defer-single-tab'].includes(action)) {
+    await handleSearchTabAction(action, searchChip, actionEl);
+    return;
+  }
 
   if (action === 'focus-tab-search') {
     document.getElementById('tabSearch')?.focus();
