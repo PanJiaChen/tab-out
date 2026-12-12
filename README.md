@@ -25,15 +25,17 @@ The agent will walk you through it. Takes about 1 minute.
 ## Features
 
 - **See all your tabs at a glance** on a clean grid, grouped by domain
+- **Find a tab** with `⌘K` / `Ctrl+K`. Search by title or URL within All tabs, Duplicates, Sleeping, or Saved. Press `Esc` to clear the search.
 - **Homepages group** pulls Gmail inbox, X home, YouTube, LinkedIn, GitHub homepages into one card
 - **Free memory without closing work** by sleeping eligible inactive tabs
+- **Check system memory** in the header. Refresh the snapshot to see used, available, and total memory across your device.
 - **Close individual tabs with style** with swoosh sound + confetti burst
-- **Duplicate detection** flags when you have the same page open twice, with one-click cleanup
+- **Review duplicates** by window and tab position, or clean up a whole group in one click
 - **Tab status indicators** show active/background/sleeping states with compact hoverable bars
 - **Click any tab to jump to it** across windows, no new tab opened
-- **Save for later** bookmark tabs to a checklist before closing them
+- **Save for later** moves a tab to Saved and closes it. Check it off to move it to the searchable archive.
 - **Localhost grouping** shows port numbers next to each tab so you can tell your vibe coding projects apart
-- **Expandable groups** show the first 8 tabs with a clickable "+N more"
+- **Expandable groups** show six distinct URLs at a time. Expand a card to see the rest and collapse it again when you're done.
 - **100% local** your data never leaves your machine
 - **Pure Chrome extension runtime** no server or Node.js process needed after loading the extension
 

@@ -37,7 +37,7 @@ A point-in-time reading of device-wide physical memory from `chrome.system.memor
 _Avoid_: Chrome memory, browser memory, tab memory
 
 **Tab Search**:
-A local search over every open Tab's title, URL, and domain, independent of how its domain group is currently displayed. Its query is split into case-insensitive terms and every term must occur in the Tab metadata; it does not read or index page-body text.
+A local search over titles, URLs, and domains in the selected filter, including rows in collapsed groups. Every space-separated term must occur in the metadata, ignoring case. Search never reads page-body text.
 _Avoid_: full-text search, webpage content search, history search
 
 **Search Result Mode**:
@@ -61,8 +61,10 @@ _Avoid_: inactive group, safe-to-close tab, unimportant tab
 - Tab Out is a cleanup tool, not a per-tab memory profiler. Stable Chrome extension APIs do not provide reliable per-tab memory MB values.
 - Exact per-tab memory investigation should be directed to Chrome Task Manager (Chrome menu > More tools > Task manager, then sort by Memory footprint), not represented as extension data. `Shift+Esc` is not a reliable shortcut on every platform, including macOS setups.
 - A pure Chrome extension cannot programmatically open Chrome's native Task Manager. Do not add a button that implies one-click launch; Chrome extension commands can only trigger extension-owned actions.
-- Tab Search searches the title, URL, and domain of every currently open Tab using case-insensitive term matching: every space-separated query term must occur in the Tab metadata, but terms need not be adjacent. A non-empty query shows matching Tabs in Search Result Mode; it never reads webpage body content.
-- Tab Search is always visible in the Open Tabs area and can be focused with `⌘K` / `Ctrl+K`. Search results keep each Tab's focus, save, and close actions, but v1 does not add keyboard result navigation.
+- All tabs groups identical URLs into one row and counts every copy. Show six distinct URLs per card by default. Preserve group order and expansion across searches and filter changes in the same dashboard.
+- Duplicates counts every tab sharing a URL. Review counts only the extra copies. Duplicates and Sleeping show individual tabs so that focus, save, and close always target the selected copy.
+- Saved counts active saved items only. Show its searchable archive when the main search is clear.
+- Focus header search with `⌘K` / `Ctrl+K`. Switching filters keeps the query. Pressing `Esc` in the search box clears the query and returns to the selected filter. Open tab results use a flat list. Saved results stay grouped by domain.
 - Needs Review is available only when Chrome supplies `lastAccessed`. It groups individual Review Candidates by domain or configured custom group, excludes Homepages, and ranks groups by their oldest candidate.
 - Needs Review starts collapsed to a one-line local summary. `Review` expands candidates inline, with one group open at a time. Each actual tab has its own row, including same-URL copies, and actions target its tab ID. Clicking a row title switches to that exact tab.
 - A page captures up to six review groups once, after its initial tab and snooze fetch. Membership and order stay stable across search, collapse, and subsequent dashboard renders. Completed groups remain visible; no new groups or rows replace them until the user refreshes or opens a new Tab Out page. Sleeping a tab does not count as reviewing it.
@@ -72,7 +74,7 @@ _Avoid_: inactive group, safe-to-close tab, unimportant tab
 - Review actions run one at a time to prevent duplicate submissions and keep Undo ordering predictable. Errors leave a retry path. Saved-list read/modify/write operations use an origin-wide Web Lock when available to avoid concurrent updates overwriting each other across Tab Out pages.
 - The primary cleanup action is sleeping tabs with `chrome.tabs.discard()`, not bulk closing tabs.
 - Bulk "Close all" actions should not be the main cleanup path.
-- Eligible sleep candidates exclude active, already discarded, non-auto-discardable, audible, and pinned tabs.
+- Show global and group sleep actions only in All tabs with no search query. Limit each action to the original eligible tabs still at the same URL and still eligible at execution time. Exclude active, already discarded, navigating, non-auto-discardable, audible, and pinned tabs.
 - Sleep actions should use optimistic UI updates: immediately mark eligible tabs as Sleeping/Freed Feedback in Tab Out, then call `chrome.tabs.discard()` in the background. Do not add failure rollback unless the product explicitly needs it.
 - Keep optimistic Sleeping state separate from Freed Feedback. Optimistic Sleeping prevents later tab fetches from reverting the current Tab Out page to Live; Freed Feedback is only the short-lived row accent.
 - After a Sleep action, refresh the System Memory Snapshot silently so the numbers update without showing the loading state or re-rendering unrelated dashboard sections.

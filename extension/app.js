@@ -29,6 +29,10 @@ let tabQuerySequence = 0;
 let lastAppliedQuery = 0;
 // Groups reference the current tab objects. Only Needs Review takes a separate snapshot.
 let domainGroups = [];
+let activeFilter = 'open';
+let savedTabs = { active: [], archived: [] };
+const cardSlots = new Map();
+const expandedDomains = new Set();
 const FREED_FEEDBACK_MS = 6000;
 const REVIEW_INACTIVE_MS = 7 * 24 * 60 * 60 * 1000;
 const REVIEW_SNOOZE_MS = 30 * 24 * 60 * 60 * 1000;
@@ -175,7 +179,7 @@ function normalizeSystemMemoryInfo(info) {
 /**
  * fetchOpenTabs()
  *
- * Rebuild the groups and footer from one Chrome snapshot. Returns whether
+ * Rebuild the groups and counts from one Chrome snapshot. Returns whether
  * the rows changed, so sleep actions can update just the status indicators.
  */
 async function fetchOpenTabs() {
@@ -193,10 +197,13 @@ async function fetchOpenTabs() {
   const now = Date.now();
   const newtabUrl = chrome.runtime.getURL('index.html');
   reconcileSleepTracking(tabs, now);
+  const windows = new Map();
   openTabs = tabs.map(tab => {
+    if (!windows.has(tab.windowId)) windows.set(tab.windowId, windows.size + 1);
     const discarded = Boolean(tab.discarded || optimisticSleepUrls.has(tab.id));
     return {
       ...tab,
+      windowNumber: windows.get(tab.windowId),
       host: getTabHost(tab.url),
       discarded,
       freedByTabOut: discarded && hasFreedFeedback(tab.id, now),
@@ -206,8 +213,10 @@ async function fetchOpenTabs() {
   scheduleFreedFeedbackCleanup();
   const realTabs = getRealTabs();
   domainGroups = groupTabs(realTabs);
-  const statTabs = document.getElementById('statTabs');
-  if (statTabs) statTabs.textContent = realTabs.length;
+  // Pin each domain to its first position for the lifetime of this dashboard.
+  for (const { domain } of domainGroups) {
+    if (!cardSlots.has(domain)) cardSlots.set(domain, cardSlots.size);
+  }
   return previous.length !== openTabs.length || openTabs.some((tab, i) =>
     tab.id !== previous[i].id || tab.url !== previous[i].url || tab.title !== previous[i].title);
 }
@@ -364,24 +373,6 @@ async function closeDuplicates(urls, selection = null) {
   showToast(message);
 }
 
-function getDuplicateTabInfo(tabs) {
-  const urlCounts = new Map();
-  for (const tab of tabs || []) {
-    if (!tab.url) continue;
-    urlCounts.set(tab.url, (urlCounts.get(tab.url) || 0) + 1);
-  }
-
-  const dupeUrls = [];
-  let duplicateCount = 0;
-  for (const [url, count] of urlCounts) {
-    if (count <= 1) continue;
-    dupeUrls.push(url);
-    duplicateCount += count - 1;
-  }
-
-  return { dupeUrls, duplicateCount };
-}
-
 const duplicateReviewKeepTabIds = new Map();
 
 function getDuplicateTabGroups(tabs) {
@@ -398,6 +389,16 @@ function getDuplicateTabGroups(tabs) {
     .map(([url, matching]) => ({ url, tabs: matching }));
 }
 
+function tabLocation(tab) {
+  const position = Number.isInteger(tab.index) ? ` · Tab ${tab.index + 1}` : '';
+  return `Window ${tab.windowNumber}${position}${tab.active ? ' · Active' : ''}`;
+}
+
+function setReviewBackgroundInert(inert) {
+  document.querySelector('.container').inert = inert;
+  document.getElementById('reviewUndoToast').inert = inert;
+}
+
 function closeDuplicateReview() {
   const modal = document.getElementById('duplicateReviewModal');
   const body = document.getElementById('duplicateReviewBody');
@@ -405,6 +406,9 @@ function closeDuplicateReview() {
   if (body) body.textContent = '';
   document.documentElement.classList.remove('duplicate-review-open');
   duplicateReviewKeepTabIds.clear();
+  setReviewBackgroundInert(false);
+  const trigger = document.querySelector('[data-action="dedup-all-keep-one"]');
+  (trigger || document.querySelector('[data-filter="duplicates"]')).focus({ preventScroll: true });
 }
 
 function renderDuplicateReview() {
@@ -419,6 +423,7 @@ function renderDuplicateReview() {
   }
 
   const duplicateCount = groups.reduce((total, group) => total + group.tabs.length - 1, 0);
+  const focusedTab = document.activeElement?.dataset.tabId;
   body.innerHTML = `
     <p class="duplicate-review-summary"><strong>${duplicateCount} extra tab${duplicateCount !== 1 ? 's' : ''} to review</strong><span>Choose one tab to keep in each group, then close the extras yourself.</span></p>
     <div class="duplicate-review-groups">
@@ -447,7 +452,7 @@ function renderDuplicateReview() {
                   <div class="duplicate-review-tab ${isKeep ? 'is-keep' : ''}">
                     <div class="duplicate-review-tab-copy">
                       <strong>${escapeHtml(tabTitle)}</strong>
-                      <span>${tab.active ? 'Active tab' : `Window ${escapeHtml(tab.windowId)}`}</span>
+                      <span>${tabLocation(tab)}</span>
                     </div>
                     <div class="duplicate-review-tab-actions">
                       <button class="action-btn ${isKeep ? 'primary' : ''}" data-action="keep-duplicate-tab" data-tab-id="${safeTabId}" data-duplicate-url="${safeUrl}" aria-pressed="${isKeep}" aria-label="Keep tab: ${escapeHtml(tabTitle)}">${isKeep ? 'Keeping' : 'Keep this'}</button>
@@ -461,10 +466,14 @@ function renderDuplicateReview() {
     </div>`;
   document.documentElement.classList.add('duplicate-review-open');
   modal.hidden = false;
+  setReviewBackgroundInert(true);
+  const keep = focusedTab && body.querySelector(`[data-action="keep-duplicate-tab"][data-tab-id="${focusedTab}"]`);
+  (keep || modal.querySelector('.duplicate-review-close')).focus({ preventScroll: true });
 }
 
 async function openDuplicateReview() {
   if (await fetchOpenTabs()) renderOpenTabsView();
+  if (activeFilter !== 'duplicates' || getTabSearchQuery()) return;
   if (getDuplicateTabGroups(getRealTabs()).length === 0) {
     renderOpenTabsSectionCount();
     showToast('No duplicates found');
@@ -1088,25 +1097,32 @@ function timeAgo(dateStr) {
   return diffDays + ' days ago';
 }
 
-/**
- * getGreeting() — "Good morning / afternoon / evening"
- */
-function getGreeting() {
-  const hour = new Date().getHours();
-  if (hour < 12) return 'Good morning';
-  if (hour < 17) return 'Good afternoon';
-  return 'Good evening';
-}
+function initializeMast() {
+  const platform = navigator.userAgentData?.platform || navigator.platform;
+  const isMac = /Mac|iPhone|iPad/i.test(platform);
+  document.querySelector('.tab-search-shortcut').textContent = isMac ? '⌘ K' : 'Ctrl K';
+  document.getElementById('tabSearch').setAttribute('aria-keyshortcuts', isMac ? 'Meta+K' : 'Control+K');
 
-/**
- * getDateDisplay() — "Friday, April 4, 2026"
- */
-function getDateDisplay() {
-  return new Date().toLocaleDateString('en-US', {
-    weekday: 'long',
-    year:    'numeric',
-    month:   'long',
-    day:     'numeric',
+  const date = document.getElementById('dateDisplay');
+  let timer;
+  function updateGreetingAndDate() {
+    const now = new Date();
+    const hour = now.getHours();
+    const [greeting, nextHour] = hour < 12 ? ['Good morning', 12]
+      : hour < 17 ? ['Good afternoon', 17] : ['Good evening', 24];
+    document.getElementById('greeting').textContent = greeting;
+    date.textContent = now.toLocaleDateString('en-US', { dateStyle: 'full' });
+    date.dateTime = [now.getFullYear(), now.getMonth() + 1, now.getDate()]
+      .map(part => String(part).padStart(2, '0')).join('-');
+
+    const next = new Date(now);
+    next.setHours(nextHour, 0, 0, 0);
+    clearTimeout(timer);
+    timer = setTimeout(updateGreetingAndDate, next - now);
+  }
+  updateGreetingAndDate();
+  document.addEventListener('visibilitychange', () => {
+    if (!document.hidden) updateGreetingAndDate();
   });
 }
 
@@ -1307,10 +1323,11 @@ function renderFreeMemoryButton(tabs, action, label, attrs = '') {
   if (count === 0) return '';
 
   const noun = count === 1 ? 'tab' : 'tabs';
+  const description = label(count, noun);
   return `
-    <button class="action-btn free-memory" data-action="${action}" ${attrs}>
+    <button class="action-btn free-memory" data-action="${action}" ${attrs} aria-label="${description}" title="${description}">
       ${ICONS.sleep}
-      ${label(count, noun)}
+      Sleep ${count}${action === 'free-memory-all' ? `<span class="visually-hidden"> inactive</span> ${noun}` : ''}
     </button>`;
 }
 
@@ -1391,7 +1408,7 @@ function renderNeedsReview() {
     </section>`;
 }
 
-function renderNeedsReviewMount({ hidden = Boolean(getTabSearchQuery()) } = {}) {
+function renderNeedsReviewMount({ hidden = activeFilter !== 'open' || Boolean(getTabSearchQuery()) } = {}) {
   const needsReviewMount = document.getElementById('needsReviewMount');
   if (!needsReviewMount) return;
 
@@ -1458,55 +1475,42 @@ function escapeHtml(value) {
 
 function formatMemory(bytes) {
   const mb = bytes / (1024 * 1024);
-  if (mb >= 1024) return `${(mb / 1024).toFixed(mb >= 10 * 1024 ? 0 : 1)} GB`;
+  if (mb >= 1024) return `${Number((mb / 1024).toFixed(1))} GB`;
   return `${Math.round(mb)} MB`;
 }
 
-function renderSystemMemoryStat(label, value, detail = '') {
+function renderSystemMemoryStat(label, value) {
   return `
-    <div class="system-memory-stat">
-      <div class="system-memory-label">${escapeHtml(label)}</div>
-      <div class="system-memory-value">${escapeHtml(value)}</div>
-      ${detail ? `<div class="system-memory-detail">${escapeHtml(detail)}</div>` : ''}
-    </div>`;
-}
-
-function renderSystemMemoryUnavailable(message) {
-  const statsEl = document.getElementById('systemMemoryStats');
-  const usageEl = document.getElementById('systemMemoryUsage');
-  if (usageEl) usageEl.textContent = '';
-  if (statsEl) {
-    statsEl.innerHTML = `
-      <div class="system-memory-status">
-        ${escapeHtml(message)}
-      </div>`;
-  }
+    <span class="system-memory-stat">
+      <span class="system-memory-label">${escapeHtml(label)}</span>
+      <b class="system-memory-value">${escapeHtml(value)}</b>
+    </span>`;
 }
 
 async function renderSystemMemoryPanel({ silent = false } = {}) {
-  const panel = document.getElementById('systemMemoryPanel');
+  const meter = document.getElementById('systemMemoryMeter');
   const statsEl = document.getElementById('systemMemoryStats');
   const usageEl = document.getElementById('systemMemoryUsage');
-  if (!panel || !statsEl) return;
+  if (!meter || !statsEl || !usageEl) return;
 
-  if (!silent) {
-    statsEl.innerHTML = '<div class="system-memory-loading">Loading memory snapshot...</div>';
-    if (usageEl) usageEl.textContent = '';
-  }
-
-  if (!hasSystemMemoryApi()) {
-    if (!silent) renderSystemMemoryUnavailable('chrome.system.memory is unavailable in this context.');
-    return;
-  }
-
-  const rawInfo = await getSystemMemoryInfo();
-  const snapshot = normalizeSystemMemoryInfo(rawInfo);
+  const snapshot = normalizeSystemMemoryInfo(await getSystemMemoryInfo());
   if (!snapshot) {
-    if (!silent) renderSystemMemoryUnavailable('Could not read system memory snapshot.');
+    if (silent) return;
+    const message = hasSystemMemoryApi()
+      ? 'Could not read system memory snapshot.'
+      : 'chrome.system.memory is unavailable in this context.';
+    meter.hidden = true;
+    meter.removeAttribute('aria-valuenow');
+    usageEl.textContent = '';
+    statsEl.innerHTML = `<div class="system-memory-status">${escapeHtml(message)}</div>`;
     return;
   }
 
-  if (usageEl) usageEl.textContent = `${snapshot.usedPercent.toFixed(1)}% used`;
+  const percent = snapshot.usedPercent.toFixed(1);
+  usageEl.textContent = `${percent}% used`;
+  meter.setAttribute('aria-valuenow', percent);
+  meter.style.setProperty('--used', `${percent}%`);
+  meter.hidden = false;
   statsEl.innerHTML = [
     renderSystemMemoryStat('Used', formatMemory(snapshot.usedCapacity)),
     renderSystemMemoryStat('Available', formatMemory(snapshot.availableCapacity)),
@@ -1562,16 +1566,10 @@ function localFaviconUrl(pageUrl) {
   }
 }
 
-function renderTabChip(tab, groupDomain, urlCounts = {}, { showDomain = false } = {}) {
-  let label = cleanTitle(smartTitle(stripTitleNoise(tab.title || ''), tab.url), groupDomain || '');
-  // For localhost tabs, prepend port number so you can tell projects apart
-  try {
-    const parsed = new URL(tab.url);
-    if (parsed.hostname === 'localhost' && parsed.port) label = `${parsed.port} ${label}`;
-  } catch {}
-
-  const count    = urlCounts[tab.url] || 1;
-  const dupeTag  = count > 1 ? ` <span class="chip-dupe-badge">(${count}x)</span>` : '';
+function renderTabChip(tab, groupDomain, urlCounts = {}, { showDomain = false, filtered = false } = {}) {
+  const label = cleanTitle(smartTitle(stripTitleNoise(tab.title || ''), tab.url), groupDomain) || tab.url;
+  const port = tab.host === 'localhost' ? new URL(tab.url).port : '';
+  const count = urlCounts[tab.url] || 1;
   const classes = [
     'page-chip',
     'clickable',
@@ -1580,32 +1578,31 @@ function renderTabChip(tab, groupDomain, urlCounts = {}, { showDomain = false } 
     tab.discarded && tab.freedByTabOut ? 'is-freed-tab' : '',
     tab.discarded ? 'is-sleeping-tab' : '',
   ].filter(Boolean).join(' ');
-  const safeUrl   = escapeHtml(tab.url || '');
-  const safeTabId = escapeHtml(tab.id ?? '');
-  const safeTitle = escapeHtml(label);
-  let domain = '';
-  try { domain = new URL(tab.url).hostname; } catch {}
   const faviconUrl = localFaviconUrl(tab.url);
-  const domainMeta = showDomain && domain
-    ? `<span class="chip-domain">${escapeHtml(friendlyDomain(domain) || domain)}</span>`
-    : '';
+  const copy = (filtered || showDomain) && count > 1;
+  const metadata = [showDomain && friendlyDomain(tab.host), copy && tabLocation(tab)].filter(Boolean);
+  const tooltip = [tab.title !== tab.url && tab.title, tab.url];
+  if (copy) tooltip.push(tabLocation(tab));
+  const safeUrl = escapeHtml(tab.url);
+  const safeTitle = escapeHtml(label);
 
-  return `<div class="${classes}" data-action="focus-tab" data-tab-id="${safeTabId}" data-tab-url="${safeUrl}" title="${safeTitle}">
-    <span class="chip-state-stack">
-      ${faviconUrl ? `<img class="chip-favicon" src="${escapeHtml(faviconUrl)}" alt="">` : ''}
-      ${renderTabStateBar(tab)}
-    </span>
-    <span class="chip-title-block">
-      <span class="chip-text">${safeTitle}${dupeTag}</span>
-      ${domainMeta}
-    </span>
+  return `<div class="${classes}" data-action="focus-tab" data-tab-id="${escapeHtml(tab.id)}" data-tab-url="${safeUrl}" title="${escapeHtml(tooltip.filter(Boolean).join('\n'))}">
+    <button class="chip-target" type="button">
+      <span class="chip-state-stack">
+        ${faviconUrl ? `<img class="chip-favicon" src="${escapeHtml(faviconUrl)}" alt="">` : ICONS.tabs}
+        ${renderTabStateBar(tab)}
+      </span>
+      <span class="chip-title-block">
+        <span class="chip-text">${port ? `<small>${port}</small> ` : ''}${safeTitle}</span>
+        ${metadata.length ? `<span class="chip-domain">${escapeHtml(metadata.join(' · '))}</span>` : ''}
+      </span>
+      ${count > 1 && !copy ? `<span class="chip-dupe-badge">(${count}x)</span>` : ''}
+    </button>
     <div class="chip-actions">
-      <button class="chip-action chip-save" data-action="defer-single-tab" data-tab-url="${safeUrl}" title="Save for later">
+      <button class="chip-action chip-save" data-action="defer-single-tab" data-tab-url="${safeUrl}" title="Save for later and close" aria-label="Save and close ${safeTitle}">
         <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" stroke-width="2" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" d="M17.593 3.322c1.1.128 1.907 1.077 1.907 2.185V21L12 17.25 4.5 21V5.507c0-1.108.806-2.057 1.907-2.185a48.507 48.507 0 0 1 11.186 0Z" /></svg>
       </button>
-      <button class="chip-action chip-close" data-action="close-single-tab" data-tab-url="${safeUrl}" title="Close this tab">
-        <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" stroke-width="2.5" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" d="M6 18 18 6M6 6l12 12" /></svg>
-      </button>
+      <button class="chip-action chip-close" data-action="close-single-tab" data-tab-url="${safeUrl}" title="Close this tab" aria-label="Close ${safeTitle}">${ICONS.close}</button>
     </div>
   </div>`;
 }
@@ -1624,19 +1621,19 @@ function getTabSearchText(tab) {
   return [tab.title || '', tab.url || '', domain].join(' ').toLocaleLowerCase();
 }
 
-function getTabSearchResults(query = getTabSearchQuery()) {
+function getTabSearchResults(query, tabs) {
   const terms = getTabSearchTerms(query);
   if (terms.length === 0) return [];
-  return getRealTabs().filter(tab => {
+  return tabs.filter(tab => {
     const searchableText = getTabSearchText(tab);
     return terms.every(term => searchableText.includes(term));
   });
 }
 
-function renderTabSearchResults(query = getTabSearchQuery()) {
-  const matchingTabs = getTabSearchResults(query);
+function renderTabSearchResults(query, tabs) {
+  const matchingTabs = getTabSearchResults(query, tabs);
   if (matchingTabs.length === 0) {
-    return `<div class="tab-search-empty">No open tabs match “${escapeHtml(query)}”</div>`;
+    return `<div class="tab-search-empty">No tabs match “${escapeHtml(query)}”</div>`;
   }
 
   const urlCounts = {};
@@ -1661,51 +1658,98 @@ function renderTabSearchResults(query = getTabSearchQuery()) {
     </div>`;
 }
 
-// Refresh counts and representatives without replaying every card's entrance animation.
-function renderDomainCards(container) {
-  const cards = new Map([...container.querySelectorAll('.domain-card')].map(card => [card.dataset.domainId, card]));
-  if (!cards.size) {
-    container.innerHTML = domainGroups.map(group => renderDomainCard(group)).join('');
-    return;
-  }
+function getTabViews() {
+  const open = getRealTabs();
+  const duplicates = getDuplicateTabGroups(open);
+  return {
+    open,
+    sleeping: open.filter(tab => tab.discarded),
+    duplicates: duplicates.flatMap(group => group.tabs),
+    extraCopies: duplicates.reduce((total, group) => total + group.tabs.length - 1, 0),
+    saved: savedTabs.active,
+  };
+}
 
+function columnCount() {
+  return Number(getComputedStyle(document.documentElement).getPropertyValue('--columns')) || 1;
+}
+
+function makeColumns(container) {
+  const columns = Array.from({ length: columnCount() }, () => {
+    const el = document.createElement('div');
+    el.className = 'tab-column';
+    return el;
+  });
+  container.replaceChildren(...columns);
+  return columns;
+}
+
+function renderDomainCards(container, tabs) {
+  const filtered = activeFilter !== 'open';
+  const included = filtered ? new Set(tabs) : null;
+  const groups = filtered
+    ? domainGroups.map(group => ({ ...group, tabs: group.tabs.filter(tab => included.has(tab)) }))
+      .filter(group => group.tabs.length)
+    : [...domainGroups].sort((a, b) => cardSlots.get(a.domain) - cardSlots.get(b.domain));
+
+  // Reuse unaffected cards. Only rebuild columns on a view or breakpoint change.
+  const reuse = !filtered && container.dataset.layout === 'open' && container.children.length === columnCount();
+  const columns = reuse ? [...container.children] : makeColumns(container);
+  container.dataset.layout = activeFilter;
+  const cards = new Map([...container.querySelectorAll('.domain-card')].map(card => [card.dataset.domainId, card]));
   const template = document.createElement('template');
-  for (const group of domainGroups) {
+  const previousCards = new Map();
+  groups.forEach((group, index) => {
     const key = getDomainCardId(group.domain);
+    const slot = filtered ? index : cardSlots.get(group.domain);
+    const column = columns[slot % columns.length];
+    const html = renderDomainCard(group, !filtered && expandedDomains.has(key), filtered);
     const card = cards.get(key);
-    if (!card) {
-      container.insertAdjacentHTML('beforeend', renderDomainCard(group));
-      continue;
-    }
-    cards.delete(key);
-    const expanded = card.dataset.expanded === 'true';
-    template.innerHTML = renderDomainCard(group, expanded);
+    template.innerHTML = html;
     const next = template.content.firstElementChild;
+    if (!card) {
+      // Undo may restore a domain between two cards that are still visible.
+      const previous = previousCards.get(column);
+      column.insertBefore(next, previous ? previous.nextSibling : column.firstChild);
+      previousCards.set(column, next);
+      return;
+    }
+    previousCards.set(column, card);
+    cards.delete(key);
     if (!card.isEqualNode(next)) {
       card.className = next.className;
       card.replaceChildren(...next.childNodes);
     }
-  }
+  });
   for (const card of cards.values()) card.remove();
 }
 
 function renderOpenTabsView() {
-  const openTabsSection = document.getElementById('openTabsSection');
-  const openTabsMissionsEl = document.getElementById('openTabsMissions');
-  const openTabsSectionTitle = document.getElementById('openTabsSectionTitle');
-  if (!openTabsSection || !openTabsMissionsEl) return;
-
-  if (!domainGroups.length && !getReviewSessionGroups().length && openTabsSection.style.display === 'none') return;
-
+  const views = getTabViews();
   const query = getTabSearchQuery();
-  if (openTabsSectionTitle) openTabsSectionTitle.textContent = 'Open tabs';
-  renderOpenTabsSectionCount();
-  openTabsMissionsEl.classList.toggle('search-active', Boolean(query));
-  renderNeedsReviewMount({ hidden: Boolean(query) });
-  if (query) openTabsMissionsEl.innerHTML = renderTabSearchResults(query);
-  else if (!domainGroups.length) openTabsMissionsEl.innerHTML = renderEmptyState();
-  else renderDomainCards(openTabsMissionsEl);
-  openTabsSection.style.display = 'block';
+  const saved = activeFilter === 'saved';
+  const filtered = activeFilter !== 'open' || Boolean(query);
+  document.body.toggleAttribute('data-filtered', filtered);
+  document.getElementById('openTabsSection').style.display = saved ? 'none' : 'block';
+  document.getElementById('deferredColumn').hidden = !saved;
+  renderOpenTabsSectionCount(views);
+  renderNeedsReviewMount({ hidden: filtered });
+  if (saved) {
+    renderSavedView();
+    return;
+  }
+
+  const container = document.getElementById('openTabsMissions');
+  const tabs = views[activeFilter];
+  container.classList.toggle('search-active', Boolean(query));
+  if (query || !tabs.length) {
+    delete container.dataset.layout;
+    if (query) container.innerHTML = renderTabSearchResults(query, tabs);
+    else if (activeFilter === 'open') container.innerHTML = renderEmptyState();
+    else container.innerHTML = `<div class="filter-empty">No ${activeFilter === 'sleeping' ? 'sleeping' : 'duplicate'} tabs.</div>`;
+    return;
+  }
+  renderDomainCards(container, tabs);
 }
 
 function updateTabChipState(chip, tab) {
@@ -1733,31 +1777,24 @@ function updateVisibleTabStates() {
   });
 }
 
-function renderOpenTabsSectionCount() {
-  const openTabsSectionCount = document.getElementById('openTabsSectionCount');
-  if (!openTabsSectionCount) return;
-
-  const query = getTabSearchQuery();
-  if (query) {
-    openTabsSectionCount.textContent = '';
-    return;
+function renderOpenTabsSectionCount(views = getTabViews()) {
+  for (const button of document.querySelectorAll('[data-filter]')) {
+    const filter = button.dataset.filter;
+    button.setAttribute('aria-pressed', String(filter === activeFilter));
+    button.querySelector('.num').textContent = views[filter].length;
   }
+  const actions = document.getElementById('openTabsSectionCount');
+  actions.replaceChildren();
+  if (getTabSearchQuery()) return;
 
-  const realTabs = getRealTabs();
-  const globalFreeMemoryButton = renderFreeMemoryButton(
-    realTabs,
-    'free-memory-all',
-    (count) => `Sleep ${count} inactive tab${count !== 1 ? 's' : ''}`
-  );
-  const { duplicateCount } = getDuplicateTabInfo(realTabs);
-  const globalDeduplicateButton = duplicateCount > 0
-    ? `<button class="action-btn" data-action="dedup-all-keep-one">Review ${duplicateCount} duplicate${duplicateCount !== 1 ? 's' : ''}</button>`
-    : '';
-  openTabsSectionCount.innerHTML = [
-    `${domainGroups.length} domain${domainGroups.length !== 1 ? 's' : ''}`,
-    globalFreeMemoryButton,
-    globalDeduplicateButton,
-  ].filter(Boolean).join(' &nbsp;&middot;&nbsp; ');
+  if (activeFilter === 'open') {
+    const sleep = renderFreeMemoryButton(views.open, 'free-memory-all', (count, noun) => `Sleep ${count} inactive ${noun}`);
+    const count = domainGroups.length;
+    actions.innerHTML = `<span class="group-summary">${count} group${count === 1 ? '' : 's'}</span>${sleep}`;
+  } else if (activeFilter === 'duplicates' && views.extraCopies) {
+    const count = views.extraCopies;
+    actions.innerHTML = `<button class="action-btn primary" data-action="dedup-all-keep-one">Review ${count} extra tab${count === 1 ? '' : 's'}</button>`;
+  }
 }
 
 function updateDomainFreeMemoryButton(group) {
@@ -1784,7 +1821,7 @@ function updateDomainFreeMemoryButton(group) {
 }
 
 function refreshSleepActionUi(membershipChanged) {
-  if (membershipChanged) {
+  if (membershipChanged || activeFilter !== 'open' || getTabSearchQuery()) {
     renderOpenTabsView();
     return;
   }
@@ -1801,16 +1838,14 @@ function getSleepToast(result, label) {
   return `No ${label}${label.endsWith('tab') ? 's' : ''} to sleep`;
 }
 
-function buildOverflowChips(hiddenTabs, urlCounts = {}) {
-  const hiddenChips = hiddenTabs.map(tab => {
-    return renderTabChip(tab, '', urlCounts);
-  }).join('');
-
+function buildOverflowChips(hiddenTabs, groupDomain, urlCounts, expanded) {
+  const hiddenChips = hiddenTabs.map(tab => renderTabChip(tab, groupDomain, urlCounts)).join('');
   return `
-    <div class="page-chips-overflow" style="display:none">${hiddenChips}</div>
-    <div class="page-chip page-chip-overflow clickable" data-action="expand-chips">
-      <span class="chip-text">+${hiddenTabs.length} more</span>
-    </div>`;
+    <div class="page-chips-overflow">${hiddenChips}</div>
+    <button class="page-chip page-chip-overflow clickable" data-action="${expanded ? 'collapse' : 'expand'}-chips" aria-expanded="${expanded}" type="button">
+      <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></svg>
+      <span class="chip-text">${expanded ? 'Show less' : `Show ${hiddenTabs.length} more`}</span>
+    </button>`;
 }
 
 
@@ -1819,150 +1854,115 @@ function buildOverflowChips(hiddenTabs, urlCounts = {}) {
    ---------------------------------------------------------------- */
 
 /**
- * renderDomainCard(group, groupIndex)
+ * renderDomainCard(group, expanded, filtered)
  *
  * Builds the HTML for one domain group card.
  * group = { domain: string, tabs: [{ url, title, id, windowId, active }] }
  */
-function renderDomainCard(group, expanded = false) {
-  const tabs      = group.tabs || [];
-  const tabCount  = tabs.length;
-  const isLanding = group.domain === '__landing-pages__';
-  const stableId  = getDomainCardId(group.domain);
+function renderDomainCard(group, expanded = false, filtered = false) {
+  const { tabs, domain } = group;
+  const label = escapeHtml(domain === '__landing-pages__' ? 'Homepages' : group.label || friendlyDomain(domain));
+  const stableId = getDomainCardId(domain);
 
-  // Count duplicates (exact URL match)
-  const urlCounts = {};
-  for (const tab of tabs) urlCounts[tab.url] = (urlCounts[tab.url] || 0) + 1;
-  const dupeUrls   = Object.entries(urlCounts).filter(([, c]) => c > 1);
-  const hasDupes   = dupeUrls.length > 0;
-  const totalExtras = dupeUrls.reduce((s, [, c]) => s + c - 1, 0);
-
-  const tabBadge = `<span class="open-tabs-badge">
-    ${ICONS.tabs}
-    ${tabCount} tab${tabCount !== 1 ? 's' : ''} open
-  </span>`;
-
-  const dupeBadge = hasDupes
-    ? `<span class="open-tabs-badge" style="color:var(--accent-amber);background:rgba(200,113,58,0.08);">
-        ${totalExtras} duplicate${totalExtras !== 1 ? 's' : ''}
-      </span>`
-    : '';
-
-  // Deduplicate for display: show each URL once, with (Nx) badge if duped
-  const seen = new Set();
-  const uniqueTabs = [];
+  // The default view groups exact URLs. Filtered views act on individual tabs.
+  const urlCounts = Object.create(null);
+  const rows = [];
   for (const tab of tabs) {
-    if (!seen.has(tab.url)) { seen.add(tab.url); uniqueTabs.push(tab); }
+    urlCounts[tab.url] = (urlCounts[tab.url] || 0) + 1;
+    if (filtered || urlCounts[tab.url] === 1) rows.push(tab);
   }
+  const dupeUrls = Object.keys(urlCounts).filter(url => urlCounts[url] > 1);
+  const limit = filtered ? rows.length : 6;
+  const pageChips = rows.slice(0, limit).map(tab => renderTabChip(tab, domain, urlCounts, { filtered })).join('');
+  const overflow = rows.length > limit ? buildOverflowChips(rows.slice(limit), domain, urlCounts, expanded) : '';
 
-  const visibleTabs = expanded ? uniqueTabs : uniqueTabs.slice(0, 8);
-  const extraCount  = uniqueTabs.length - visibleTabs.length;
-
-  const pageChips = visibleTabs.map(tab => {
-    return renderTabChip(tab, group.domain, urlCounts);
-  }).join('') + (extraCount > 0 ? buildOverflowChips(uniqueTabs.slice(8), urlCounts) : '');
-
-  let actionsHtml = renderFreeMemoryButton(
-    tabs,
-    'free-memory-domain',
-    (count, noun) => `Sleep ${count} ${noun}`,
-    `data-domain-id="${stableId}"`
-  );
-
-  if (hasDupes) {
-    const dupeUrlsEncoded = dupeUrls.map(([url]) => encodeURIComponent(url)).join(',');
-    actionsHtml += `
-      <button class="action-btn" data-action="dedup-keep-one" data-dupe-urls="${dupeUrlsEncoded}">
-        Close ${totalExtras} duplicate${totalExtras !== 1 ? 's' : ''}
+  let actions = '';
+  if (!filtered) {
+    const sleep = renderFreeMemoryButton(
+      tabs,
+      'free-memory-domain',
+      (count, noun) => `Sleep ${count} ${noun}`,
+      `data-domain-id="${stableId}"`
+    );
+    let dedup = '';
+    if (dupeUrls.length) {
+      const extras = tabs.length - rows.length;
+      const hint = `Close ${extras} duplicate tab${extras === 1 ? '' : 's'} in ${label}, keeping one copy per URL`;
+      dedup = `<button class="action-btn deduplicate" data-action="dedup-keep-one" data-dupe-urls="${dupeUrls.map(encodeURIComponent).join(',')}" title="${hint}" aria-label="${hint}">
+        <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+          <rect x="8" y="8" width="14" height="14" rx="2"/><path d="M4 16a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2m-3.5 8.5 5 5m0-5-5 5"/>
+        </svg>${extras}
       </button>`;
+    }
+    actions = `<div class="actions">${dedup}${sleep}</div>`;
   }
 
   return `
-    <div class="mission-card domain-card ${hasDupes ? 'has-amber-bar' : 'has-neutral-bar'}" data-domain-id="${stableId}">
-      <div class="status-bar"></div>
+    <div class="mission-card domain-card ${dupeUrls.length ? 'has-amber-bar' : 'has-neutral-bar'}" data-domain-id="${stableId}"${filtered ? ' data-filtered' : ''}${expanded ? ' data-expanded' : ''}>
       <div class="mission-content">
         <div class="mission-top">
-          <span class="mission-name">${isLanding ? 'Homepages' : (group.label || friendlyDomain(group.domain))}</span>
-          ${tabBadge}
-          ${dupeBadge}
+          <span class="mission-name" title="${label}">${label}</span>
+          <span class="open-tabs-badge"><span class="mission-page-count">${tabs.length}</span><span class="visually-hidden"> tab${tabs.length === 1 ? '' : 's'} open</span></span>
+          ${actions}
         </div>
-        <div class="mission-pages">${pageChips}</div>
-        <div class="actions">${actionsHtml}</div>
-      </div>
-      <div class="mission-meta">
-        <div class="mission-page-count">${tabCount}</div>
-        <div class="mission-page-label">tabs</div>
+        <div class="mission-pages">${pageChips}${overflow}</div>
       </div>
     </div>`;
 }
 
 
-/* ----------------------------------------------------------------
-   SAVED FOR LATER — Render Checklist Column
-   ---------------------------------------------------------------- */
-
-/**
- * renderDeferredColumn()
- *
- * Reads saved tabs from chrome.storage.local and renders the right-side
- * "Saved for Later" checklist column. Shows active items as a checklist
- * and completed items in a collapsible archive.
- */
 async function renderDeferredColumn() {
-  const column         = document.getElementById('deferredColumn');
-  const list           = document.getElementById('deferredList');
-  const empty          = document.getElementById('deferredEmpty');
-  const countEl        = document.getElementById('deferredCount');
-  const archiveEl      = document.getElementById('deferredArchive');
-  const archiveCountEl = document.getElementById('archiveCount');
-  const archiveList    = document.getElementById('archiveList');
-
-  if (!column) return;
-
   try {
-    const { active, archived } = await getSavedTabs();
-
-    // Hide the entire column if there's nothing to show
-    if (active.length === 0 && archived.length === 0) {
-      column.style.display = 'none';
-      return;
-    }
-
-    column.style.display = 'block';
-
-    // Render active checklist items
-    if (active.length > 0) {
-      countEl.textContent = `${active.length} item${active.length !== 1 ? 's' : ''}`;
-      list.innerHTML = active.map(item => renderDeferredItem(item)).join('');
-      list.style.display = 'block';
-      empty.style.display = 'none';
-    } else {
-      list.style.display = 'none';
-      countEl.textContent = '';
-      empty.style.display = 'block';
-    }
-
-    // Render archive section
-    if (archived.length > 0) {
-      archiveCountEl.textContent = `(${archived.length})`;
-      archiveList.innerHTML = archived.map(item => renderArchiveItem(item)).join('');
-      archiveEl.style.display = 'block';
-    } else {
-      archiveEl.style.display = 'none';
-    }
-
+    savedTabs = await getSavedTabs();
   } catch (err) {
     console.warn('[tab-out] Could not load saved tabs:', err);
-    column.style.display = 'none';
+    savedTabs = { active: [], archived: [], error: true };
   }
+  document.querySelector('[data-filter="saved"] .num').textContent = savedTabs.active.length;
+  if (activeFilter === 'saved') renderSavedView();
 }
 
-/**
- * renderDeferredItem(item)
- *
- * Builds HTML for one active checklist item: checkbox, title link,
- * domain, time ago, dismiss button.
- */
+function renderSavedView() {
+  const list = document.getElementById('deferredList');
+  const empty = document.getElementById('deferredEmpty');
+  const query = getTabSearchQuery();
+  const items = query ? getTabSearchResults(query, savedTabs.active) : savedTabs.active;
+  list.hidden = items.length === 0;
+  empty.hidden = !list.hidden;
+  if (list.hidden) {
+    list.replaceChildren();
+    empty.textContent = savedTabs.error ? 'Could not load saved tabs.'
+      : query ? 'No saved tabs match your search.' : 'No saved tabs.';
+  } else {
+    const columns = makeColumns(list);
+    const groups = groupTabs(items.map(item => ({ ...item, host: getTabHost(item.url) || 'other' })));
+    groups.forEach((group, i) => {
+      const name = group.domain === '__landing-pages__' ? 'Homepages' : group.label || friendlyDomain(group.domain);
+      columns[i % columns.length].insertAdjacentHTML('beforeend', `
+        <section class="mission-card saved-card">
+          <div class="mission-top">
+            <h2 class="mission-name">${escapeHtml(name)}</h2>
+            <span class="open-tabs-badge">${group.tabs.length}</span>
+          </div>
+          ${group.tabs.map(renderDeferredItem).join('')}
+        </section>`);
+    });
+  }
+
+  const archive = document.getElementById('deferredArchive');
+  archive.style.display = savedTabs.archived.length && !query ? 'block' : 'none';
+  document.getElementById('archiveCount').textContent = `(${savedTabs.archived.length})`;
+  if (!query) renderArchiveList();
+}
+
+function renderArchiveList() {
+  if (!document.getElementById('archiveToggle').classList.contains('open')) return;
+  const query = document.getElementById('archiveSearch').value.trim();
+  const items = query ? getTabSearchResults(query, savedTabs.archived) : savedTabs.archived;
+  document.getElementById('archiveList').innerHTML = items.map(renderArchiveItem).join('')
+    || '<div class="deferred-empty">No results</div>';
+}
+
 function savedLinkUrl(url) {
   try {
     return ['http:', 'https:', 'file:'].includes(new URL(url).protocol) ? escapeHtml(url) : '#';
@@ -1977,7 +1977,7 @@ function renderDeferredItem(item) {
 
   return `
     <div class="deferred-item" data-deferred-id="${escapeHtml(item.id)}">
-      <input type="checkbox" class="deferred-checkbox" data-action="check-deferred" data-deferred-id="${escapeHtml(item.id)}">
+      <input type="checkbox" class="deferred-checkbox" aria-label="Archive ${escapeHtml(item.title || item.url)}" data-action="check-deferred" data-deferred-id="${escapeHtml(item.id)}">
       <div class="deferred-info">
         <a href="${savedLinkUrl(item.url)}" target="_blank" rel="noopener" class="deferred-title" title="${escapeHtml(item.title || '')}">
           ${faviconUrl ? `<img src="${escapeHtml(faviconUrl)}" alt="" style="width:14px;height:14px;vertical-align:-2px;margin-right:4px">` : ''}${escapeHtml(item.title || item.url)}
@@ -2014,30 +2014,12 @@ function renderArchiveItem(item) {
    MAIN DASHBOARD RENDERER
    ---------------------------------------------------------------- */
 
-/**
- * renderStaticDashboard()
- *
- * The main render function:
- * 1. Paints greeting + date
- * 2. Fetches open tabs via chrome.tabs.query()
- * 3. Groups tabs by domain (with landing pages pulled out to their own group)
- * 4. Renders domain cards
- * 5. Updates footer stats
- * 6. Renders the "Saved for Later" checklist
- */
+/** Fetch open tabs, group them by domain, and render the dashboard sections. */
 async function renderStaticDashboard() {
-  // --- Header ---
-  const greetingEl = document.getElementById('greeting');
-  const dateEl     = document.getElementById('dateDisplay');
-  if (greetingEl) greetingEl.textContent = getGreeting();
-  if (dateEl)     dateEl.textContent     = getDateDisplay();
-
-  // --- Fetch tabs ---
   await Promise.all([fetchOpenTabs(), loadReviewSnoozes()]);
   renderOpenTabsView();
-  await renderSystemMemoryPanel();
   checkTabOutDupes();
-  await renderDeferredColumn();
+  await Promise.all([renderSystemMemoryPanel(), renderDeferredColumn()]);
 }
 
 function groupTabs(realTabs) {
@@ -2145,11 +2127,6 @@ function groupTabs(realTabs) {
   });
 }
 
-async function renderDashboard() {
-  await renderStaticDashboard();
-}
-
-
 /* ----------------------------------------------------------------
    EVENT HANDLERS — using event delegation
 
@@ -2158,29 +2135,89 @@ async function renderDashboard() {
    instead of one per door.
    ---------------------------------------------------------------- */
 
+let scrollBeforeSearch = null;
+
+function updateSearch() {
+  const searching = Boolean(getTabSearchQuery());
+  if (searching && scrollBeforeSearch === null) scrollBeforeSearch = window.scrollY;
+  renderOpenTabsView();
+  const top = searching ? 0 : scrollBeforeSearch;
+  if (top !== null && top !== window.scrollY) window.scrollTo(0, top);
+  if (!searching) scrollBeforeSearch = null;
+}
+
+function clearSearch() {
+  const input = document.getElementById('tabSearch');
+  input.value = '';
+  updateSearch();
+  input.focus({ preventScroll: true });
+}
+
+function selectFilter(filter) {
+  if (activeFilter === filter) return;
+  activeFilter = filter;
+  const search = document.getElementById('tabSearch');
+  const scope = filter === 'duplicates' ? 'duplicate' : filter;
+  search.setAttribute('aria-label', `Search ${scope} tabs`);
+  search.placeholder = filter === 'saved' ? 'Search saved tabs' : 'Title or URL';
+  scrollBeforeSearch = getTabSearchQuery() ? 0 : null;
+  renderOpenTabsView();
+  // Another dashboard may have saved or archived a page since our last read.
+  if (filter === 'saved') void renderDeferredColumn();
+  if (window.scrollY) window.scrollTo(0, 0);
+}
+
+function initializeLayout() {
+  const actions = document.getElementById('openTabsSectionCount');
+  let count;
+  function resize() {
+    const next = columnCount();
+    if (count === next) return;
+    const target = document.querySelector(next === 1 ? '.mast' : '.tab-tools');
+    target.append(actions);
+    if (count) renderOpenTabsView();
+    count = next;
+  }
+  resize();
+  window.addEventListener('resize', resize);
+  if (typeof ResizeObserver !== 'undefined') {
+    new ResizeObserver(([entry]) => {
+      document.documentElement.style.setProperty('--head-height', `${Math.ceil(entry.contentRect.height)}px`);
+    }).observe(document.querySelector('header'));
+  }
+}
+
 document.addEventListener('keydown', (e) => {
+  if (e.isComposing) return;
+  if (!document.getElementById('duplicateReviewModal').hidden) {
+    if (e.key === 'Escape') {
+      e.preventDefault();
+      closeDuplicateReview();
+    }
+    return;
+  }
+  const input = document.getElementById('tabSearch');
+  if (e.key === 'Escape' && e.target === input && input.value) {
+    e.preventDefault();
+    clearSearch();
+    return;
+  }
   if (!(e.metaKey || e.ctrlKey) || e.key.toLowerCase() !== 'k') return;
-
-  const target = e.target;
-  if (target && typeof target.matches === 'function' && target.matches('input, textarea, select, [contenteditable="true"]')) return;
-
-  const searchInput = document.getElementById('tabSearch');
-  if (!searchInput) return;
+  if (e.target.matches?.('input, textarea, select, [contenteditable="true"]')) return;
   e.preventDefault();
-  searchInput.focus();
+  input.focus({ preventScroll: true });
 });
 
 document.addEventListener('mousedown', (e) => {
-  const trigger = e.target.closest?.('[data-action="focus-tab-search"]');
-  if (!trigger) return;
-
+  if (!e.target.closest?.('[data-action="focus-tab-search"]')) return;
   e.preventDefault();
-  document.getElementById('tabSearch')?.focus();
+  document.getElementById('tabSearch').focus({ preventScroll: true });
 });
 
-document.addEventListener('input', (e) => {
-  if (e.target.id !== 'tabSearch') return;
-  renderOpenTabsView();
+document.getElementById('tabSearch').addEventListener('input', updateSearch);
+document.querySelector('.tab-filters').addEventListener('click', e => {
+  const button = e.target.closest('[data-filter]');
+  if (button) selectFilter(button.dataset.filter);
 });
 
 async function getLiveTab(tabId, url) {
@@ -2270,7 +2307,7 @@ document.addEventListener('click', async (e) => {
   // Grouped rows still focus by URL, but destructive actions always use an exact ID.
   const chip = actionEl.closest('.page-chip[data-tab-id]');
   if (chip && (action === 'close-single-tab' || action === 'defer-single-tab' ||
-      (action === 'focus-tab' && chip.closest('.search-results-card')))) {
+      (action === 'focus-tab' && chip.closest('.search-results-card, .domain-card[data-filtered]')))) {
     await handleTabAction(action, chip);
     return;
   }
@@ -2281,11 +2318,7 @@ document.addEventListener('click', async (e) => {
   }
 
   if (action === 'clear-tab-search') {
-    const searchInput = document.getElementById('tabSearch');
-    if (!searchInput) return;
-    searchInput.value = '';
-    renderOpenTabsView();
-    searchInput.focus();
+    clearSearch();
     return;
   }
 
@@ -2375,41 +2408,36 @@ document.addEventListener('click', async (e) => {
   }
 
   // ---- Free memory from all eligible inactive tabs ----
-  if (action === 'free-memory-all') {
+  if (['free-memory-all', 'free-memory-domain', 'dedup-keep-one'].includes(action) &&
+      (activeFilter !== 'open' || getTabSearchQuery())) return;
+
+  if (action === 'free-memory-all' || action === 'free-memory-domain') {
+    const all = action === 'free-memory-all';
+    const group = !all && domainGroups.find(g => getDomainCardId(g.domain) === actionEl.dataset.domainId);
+    if (!all && !group) return;
+    // Never expand the scope beyond the tabs counted by the clicked button.
+    const candidates = getFreeMemoryCandidates(all ? getRealTabs() : group.tabs);
+    const seen = new Map(candidates.map(tab => [tab.id, tab.url]));
     const membershipChanged = await fetchOpenTabs();
-    const result = sleepTabsOptimistically(getRealTabs());
+    const current = all ? getRealTabs() : domainGroups.find(g => g.domain === group.domain)?.tabs || [];
+    const result = sleepTabsOptimistically(current.filter(tab => seen.get(tab.id) === tab.url));
     refreshSleepActionUi(membershipChanged);
     refreshSystemMemoryAfterSleep();
-    showToast(getSleepToast(result, 'inactive tab'));
+    const label = all ? 'inactive' : group.domain === '__landing-pages__' ? 'Homepages' : group.label || friendlyDomain(group.domain);
+    showToast(getSleepToast(result, `${label} tab`));
     return;
   }
 
-  // ---- Free memory from eligible inactive tabs in one domain group ----
-  if (action === 'free-memory-domain') {
-    const domainId = actionEl.dataset.domainId;
-    const group = domainGroups.find(g => getDomainCardId(g.domain) === domainId);
-    if (!group) return;
-
-    const groupLabel = group.domain === '__landing-pages__' ? 'Homepages' : (group.label || friendlyDomain(group.domain));
-    const membershipChanged = await fetchOpenTabs();
-    const current = domainGroups.find(g => g.domain === group.domain);
-    // Only sleep pages that were in the clicked group and are still there.
-    const seen = new Map(group.tabs.map(tab => [tab.id, tab.url]));
-    const result = sleepTabsOptimistically((current?.tabs || []).filter(tab => seen.get(tab.id) === tab.url));
-    refreshSleepActionUi(membershipChanged);
-    refreshSystemMemoryAfterSleep();
-    showToast(getSleepToast(result, `${groupLabel} tab`));
-    return;
-  }
-
-  // ---- Expand overflow chips ("+N more") ----
-  if (action === 'expand-chips') {
-    const overflowContainer = actionEl.parentElement.querySelector('.page-chips-overflow');
-    if (overflowContainer) {
-      actionEl.closest('.domain-card').dataset.expanded = 'true';
-      overflowContainer.style.display = 'contents';
-      actionEl.remove();
-    }
+  if (action === 'expand-chips' || action === 'collapse-chips') {
+    const card = actionEl.closest('.domain-card');
+    const expanded = action === 'expand-chips';
+    if (expanded) expandedDomains.add(card.dataset.domainId);
+    else expandedDomains.delete(card.dataset.domainId);
+    card.toggleAttribute('data-expanded', expanded);
+    actionEl.setAttribute('aria-expanded', String(expanded));
+    actionEl.dataset.action = expanded ? 'collapse-chips' : 'expand-chips';
+    const count = card.querySelector('.page-chips-overflow').childElementCount;
+    actionEl.querySelector('.chip-text').textContent = expanded ? 'Show less' : `Show ${count} more`;
     return;
   }
 
@@ -2479,51 +2507,19 @@ document.addEventListener('click', async (e) => {
   }
 });
 
-// ---- Archive toggle — expand/collapse the archive section ----
-document.addEventListener('click', (e) => {
-  const toggle = e.target.closest('#archiveToggle');
-  if (!toggle) return;
-
-  toggle.classList.toggle('open');
-  const body = document.getElementById('archiveBody');
-  if (body) {
-    body.style.display = body.style.display === 'none' ? 'block' : 'none';
-  }
+document.getElementById('archiveToggle').addEventListener('click', e => {
+  const expanded = e.currentTarget.classList.toggle('open');
+  e.currentTarget.setAttribute('aria-expanded', String(expanded));
+  document.getElementById('archiveBody').style.display = expanded ? 'block' : 'none';
+  if (expanded) renderArchiveList();
 });
 
-// ---- Archive search — filter archived items as user types ----
-document.addEventListener('input', async (e) => {
-  if (e.target.id !== 'archiveSearch') return;
-
-  const q = e.target.value.trim().toLowerCase();
-  const archiveList = document.getElementById('archiveList');
-  if (!archiveList) return;
-
-  try {
-    const { archived } = await getSavedTabs();
-
-    if (q.length < 2) {
-      // Show all archived items
-      archiveList.innerHTML = archived.map(item => renderArchiveItem(item)).join('');
-      return;
-    }
-
-    // Filter by title or URL containing the query string
-    const results = archived.filter(item =>
-      (item.title || '').toLowerCase().includes(q) ||
-      (item.url  || '').toLowerCase().includes(q)
-    );
-
-    archiveList.innerHTML = results.map(item => renderArchiveItem(item)).join('')
-      || '<div style="font-size:12px;color:var(--muted);padding:8px 0">No results</div>';
-  } catch (err) {
-    console.warn('[tab-out] Archive search failed:', err);
-  }
-});
-
+document.getElementById('archiveSearch').addEventListener('input', renderArchiveList);
 
 /* ----------------------------------------------------------------
    INITIALIZE
    ---------------------------------------------------------------- */
+initializeMast();
+initializeLayout();
 watchPlayingTabs();
-renderDashboard();
+renderStaticDashboard();
