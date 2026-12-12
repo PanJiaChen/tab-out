@@ -55,6 +55,7 @@ function tab(overrides) {
 
 async function loadDashboard({ tabs: initialTabs, deferred = [] }) {
   const html = await readFile(indexPath, 'utf8');
+  const scopeSource = await readFile(new URL('tab-scope.js', appPath), 'utf8');
   const appSource = await readFile(appPath, 'utf8');
   const dom = new JSDOM(html, {
     url: extensionUrl,
@@ -136,7 +137,7 @@ async function loadDashboard({ tabs: initialTabs, deferred = [] }) {
 
   dom.window.chrome = chrome;
   dom.window.console = console;
-  dom.window.eval(appSource);
+  dom.window.eval(scopeSource + '\n' + appSource);
   await flushAsyncWork();
 
   return {
@@ -150,6 +151,224 @@ async function loadDashboard({ tabs: initialTabs, deferred = [] }) {
     },
   };
 }
+
+describe('cleanup and dashboard consistency', () => {
+  const url = 'https://work.test/article';
+  const first = tab({ id: 1, url, title: 'First' });
+  const second = tab({ id: 2, url, title: 'Second', windowId: 2 });
+
+  test.each([
+    ['the kept copy closed', [second]],
+    ['the kept copy navigated', [{ ...first, url: url + '/new' }, second]],
+    ['the kept copy is navigating', [{ ...first, pendingUrl: url + '/new' }, second]],
+    ['the selected copy navigated', [first, { ...second, url: url + '/new' }]],
+    ['the selected copy closed', [first]],
+  ])('rechecks both copies before closing a duplicate when %s', async (_, current) => {
+    const { chrome, document, setTabs, audioContext } = await loadDashboard({ tabs: [first, second] });
+    fireEvent.click(document.querySelector('[data-action="dedup-all-keep-one"]'));
+    await flushAsyncWork();
+    setTabs(current);
+    fireEvent.click(document.querySelector('[data-action="close-duplicate-tab"][data-tab-id="2"]'));
+    await flushAsyncWork();
+
+    expect(chrome.tabs.remove).not.toHaveBeenCalled();
+    expect(audioContext).not.toHaveBeenCalled();
+    expect(document.getElementById('statTabs').textContent).toBe(String(current.length));
+    if (current.length === 1) {
+      expect(document.getElementById('duplicateReviewModal').hidden).toBe(true);
+      expect(document.querySelector('.chip-dupe-badge')).toBeNull();
+    }
+  });
+
+  test('group cleanup keeps the remaining live copy and skips a newly opened copy', async () => {
+    const { chrome, document, setTabs } = await loadDashboard({ tabs: [first, second] });
+    setTabs([second, { ...first, id: 3 }]);
+    fireEvent.click(document.querySelector('[data-action="dedup-keep-one"]'));
+    await flushAsyncWork();
+    expect(chrome.tabs.remove).not.toHaveBeenCalled();
+    expect(document.querySelector('.chip-dupe-badge').textContent).toBe('(2x)');
+  });
+
+  test('group cleanup keeps the active copy and updates every count', async () => {
+    const { chrome, document } = await loadDashboard({ tabs: [first, { ...second, active: true }] });
+    fireEvent.click(document.querySelector('[data-action="dedup-keep-one"]'));
+    await flushAsyncWork();
+    expect(chrome.tabs.remove).toHaveBeenCalledExactlyOnceWith([1]);
+    expect(document.getElementById('statTabs').textContent).toBe('1');
+    expect(document.querySelector('.mission-page-count').textContent).toBe('1');
+    expect(document.querySelector('.page-chip').dataset.tabId).toBe('2');
+    expect(document.querySelector('[data-action="dedup-all-keep-one"]')).toBeNull();
+  });
+
+  test.each(['.chip-close', '.chip-save'])('%s on a grouped URL leaves the other copy visible, including after search', async button => {
+    vi.useFakeTimers();
+    const { document, chrome } = await loadDashboard({ tabs: [first, second] });
+    fireEvent.click(document.querySelector(button));
+    await flushAsyncWork();
+    vi.advanceTimersByTime(600);
+    expect(chrome.tabs.remove).toHaveBeenCalledExactlyOnceWith(1);
+    expect(document.querySelector('.domain-card .page-chip')?.dataset.tabId).toBe('2');
+    expect(document.querySelector('.missions-empty-state')).toBeNull();
+    fireEvent.input(document.getElementById('tabSearch'), { target: { value: 'work' } });
+    fireEvent.click(document.querySelector('[data-action="clear-tab-search"]'));
+    expect(document.querySelector('.domain-card .page-chip')?.dataset.tabId).toBe('2');
+    expect(document.querySelector('.chip-dupe-badge')).toBeNull();
+    expect(document.querySelector('.open-tabs-badge').textContent).toContain('1 tab open');
+    expect(document.getElementById('statTabs').textContent).toBe('1');
+    fireEvent.click(document.querySelector('.chip-close'));
+    await flushAsyncWork();
+    vi.advanceTimersByTime(600);
+    expect(document.querySelector('.domain-card')).toBeNull();
+    expect(document.getElementById('statTabs').textContent).toBe('0');
+    expect(document.querySelector('.missions-empty-state')).toBeTruthy();
+  });
+
+  test.each(['.chip-close', '.chip-save'])('%s never substitutes a different same-URL tab for a stale grouped row', async button => {
+    const { chrome, document, setTabs } = await loadDashboard({ tabs: [first, second] });
+    setTabs([second]);
+    fireEvent.click(document.querySelector(button));
+    await flushAsyncWork();
+    expect(chrome.tabs.remove).not.toHaveBeenCalled();
+    expect(chrome.storage.local.set).not.toHaveBeenCalled();
+    expect(document.querySelector('.domain-card .page-chip').dataset.tabId).toBe('2');
+  });
+
+  test('sleep targets only the chosen domain even if dots and hyphens coincide', async () => {
+    const { chrome, document } = await loadDashboard({
+      tabs: [tab({ id: 1, url: 'https://a.b.com/' }), tab({ id: 2, url: 'https://a-b.com/' })],
+    });
+    const [left, right] = document.querySelectorAll('.domain-card');
+    fireEvent.click(right.querySelector('[data-action="free-memory-domain"]'));
+    await flushAsyncWork();
+    expect(chrome.tabs.discard).toHaveBeenCalledExactlyOnceWith(2);
+    expect(left.querySelector('.free-memory')).toBeTruthy();
+    expect(right.querySelector('.free-memory')).toBeNull();
+    expect(right.querySelector('.is-sleeping-tab')).toBeTruthy();
+  });
+
+  test('domain sleep skips a tab that has since left the group', async () => {
+    const { chrome, document, setTabs } = await loadDashboard({ tabs: [first] });
+    setTabs([{ ...first, url: 'https://unrelated.test/' }]);
+    fireEvent.click(document.querySelector('[data-action="free-memory-domain"]'));
+    await flushAsyncWork();
+    expect(chrome.tabs.discard).not.toHaveBeenCalled();
+    expect(document.querySelector('.page-chip').dataset.tabUrl).toBe('https://unrelated.test/');
+  });
+
+  test('rechecks each tab before discarding when it navigates while queued', async () => {
+    const nextPage = 'https://other.test/notes';
+    const { chrome, document, setTabs } = await loadDashboard({ tabs: [first, second] });
+    chrome.tabs.discard.mockImplementationOnce(async () => {
+      setTabs([{ ...first, discarded: true }, { ...second, url: nextPage }]);
+    });
+    fireEvent.click(document.querySelector('[data-action="free-memory-domain"]'));
+    await flushAsyncWork();
+    expect(chrome.tabs.discard.mock.calls).toEqual([[1]]);
+    expect(document.querySelector('.page-chip[data-tab-id="2"]').dataset.tabUrl).toBe(nextPage);
+    expect(document.querySelector('.page-chip[data-tab-id="2"]').classList.contains('is-sleeping-tab')).toBe(false);
+  });
+
+  test('follows the replacement ID returned by Chrome when sleeping and then closing a tab', async () => {
+    vi.useFakeTimers({ now: reviewNow });
+    const source = staleTab(1);
+    const replacement = { ...source, id: 42, discarded: true };
+    const { chrome, document, setTabs } = await loadDashboard({ tabs: [source] });
+    chrome.tabs.discard.mockImplementationOnce(async () => {
+      setTabs([replacement]);
+      return replacement;
+    });
+    fireEvent.click(document.querySelector('[data-action="free-memory-domain"]'));
+    await flushAsyncWork();
+    expect(document.querySelector('.page-chip.is-freed-tab')?.dataset.tabId).toBe('42');
+    expandReview(document);
+    expect(document.querySelector('.review-tab').dataset.reviewRowId).toBe('42');
+    fireEvent.input(document.getElementById('tabSearch'), { target: { value: 'review' } });
+    expect(document.querySelector('.search-results-card .is-sleeping-tab').dataset.tabId).toBe('42');
+    fireEvent.click(document.querySelector('[data-action="clear-tab-search"]'));
+    vi.advanceTimersByTime(6025);
+    expect(document.querySelector('.is-freed-tab')).toBeNull();
+    fireEvent.click(document.querySelector('.chip-close'));
+    await flushAsyncWork();
+    expect(chrome.tabs.remove).toHaveBeenCalledExactlyOnceWith(42);
+    expect(document.getElementById('statTabs').textContent).toBe('0');
+  });
+
+  test('closing extra dashboards refreshes other changed cards as well as the footer', async () => {
+    const dashboards = [tab({ id: 3, url: extensionUrl, active: true }), tab({ id: 4, url: extensionUrl })];
+    const { document, setTabs } = await loadDashboard({ tabs: [first, second, ...dashboards] });
+    setTabs([second, ...dashboards]);
+    fireEvent.click(document.querySelector('[data-action="close-tabout-dupes"]'));
+    await flushAsyncWork();
+    expect(document.querySelector('.page-chip').dataset.tabId).toBe('2');
+    expect(document.querySelector('[data-action="dedup-keep-one"]')).toBeNull();
+    expect(document.getElementById('statTabs').textContent).toBe('1');
+  });
+
+  test('successive closes keep expanded rows visible and unrelated cards intact', async () => {
+    const tabs = Array.from({ length: 11 }, (_, i) => tab({ id: i + 1, url: url + '/' + i }));
+    const other = tab({ id: 12, url: 'https://other.test/' });
+    const { document } = await loadDashboard({ tabs: [...tabs, other] });
+    const otherChip = document.querySelector('[data-tab-id="12"]');
+    fireEvent.click(document.querySelector('[data-action="expand-chips"]'));
+    for (const id of [11, 10]) {
+      fireEvent.click(document.querySelector(`[data-tab-id="${id}"] .chip-close`));
+      await flushAsyncWork();
+      expect(document.querySelector('[data-action="expand-chips"]')).toBeNull();
+      expect(document.querySelector('[data-tab-id="12"]')).toBe(otherChip);
+    }
+  });
+
+  test('a late response to an earlier close cannot bring back a closed row', async () => {
+    const { chrome, document } = await loadDashboard({ tabs: [first, { ...second, url: url + '/other' }] });
+    let finishFirstQuery;
+    const query = chrome.tabs.query.getMockImplementation();
+    chrome.tabs.query.mockImplementationOnce(async () => {
+      const snapshot = await query();
+      return new Promise(resolve => { finishFirstQuery = () => resolve(snapshot); });
+    });
+    fireEvent.click(document.querySelector('[data-tab-id="1"] .chip-close'));
+    await flushAsyncWork();
+    fireEvent.click(document.querySelector('[data-tab-id="2"] .chip-close'));
+    await flushAsyncWork();
+    finishFirstQuery();
+    await flushAsyncWork();
+    expect(document.querySelectorAll('.domain-card').length).toBe(0);
+    expect(document.getElementById('statTabs').textContent).toBe('0');
+  });
+
+  test.each(['free-memory-all', 'free-memory-domain'])('%s survives search, including overflow and feedback expiry', async action => {
+    vi.useFakeTimers();
+    const tabs = Array.from({ length: 10 }, (_, i) => tab({ id: i + 1, url: url + '/' + i }));
+    const { document } = await loadDashboard({ tabs });
+    fireEvent.click(document.querySelector(`[data-action="${action}"]`));
+    await flushAsyncWork();
+    const search = document.getElementById('tabSearch');
+    for (const feedback of [true, false]) {
+      fireEvent.input(search, { target: { value: 'work.test' } });
+      fireEvent.click(document.querySelector('[data-action="clear-tab-search"]'));
+      expect(document.querySelectorAll('.domain-card .is-sleeping-tab')).toHaveLength(10);
+      expect(document.querySelectorAll('.domain-card .is-freed-tab')).toHaveLength(feedback ? 10 : 0);
+      expect(document.querySelector('.free-memory')).toBeNull();
+      vi.advanceTimersByTime(6025);
+    }
+  });
+
+  test('counts every grouped copy and local file, excluding internal and ungroupable pages', async () => {
+    const excluded = [extensionUrl, 'chrome://newtab/', 'chrome://settings', 'about:blank', 'edge://settings',
+      'brave://settings', 'chrome-untrusted://new-tab-page/', 'data:text/plain,hello', '', undefined, 'bad url'];
+    const { document } = await loadDashboard({
+      tabs: [first, second, tab({ id: 3, url: 'file:///tmp/local.html' }),
+        ...excluded.map((url, i) => tab({ id: 4 + i, url }))],
+    });
+    expect(document.getElementById('statTabs').textContent).toBe('3');
+    expect(document.getElementById('tabOutDupeCount').textContent).toBe('2');
+    expect(document.querySelectorAll('.domain-card')).toHaveLength(2);
+    expect(document.querySelector('[data-action="free-memory-all"]').textContent).toContain('Sleep 3 inactive tabs');
+    fireEvent.click(document.querySelector('.chip-close'));
+    await flushAsyncWork();
+    expect(document.getElementById('statTabs').textContent).toBe('2');
+  });
+});
 
 describe('new tab dashboard seam', () => {
   test('renders grouped tabs, saved tabs, and the system memory snapshot', async () => {
@@ -249,7 +468,7 @@ describe('new tab dashboard seam', () => {
       ],
     });
     const page = within(document.body);
-    const alphaCard = document.querySelector('[data-domain-id="domain-alpha-test"]');
+    const alphaCard = document.querySelector('[data-tab-id="1"]').closest('.domain-card');
 
     fireEvent.click(within(alphaCard).getByRole('button', { name: /Sleep 1 tab/i }));
     await flushAsyncWork();
@@ -741,6 +960,10 @@ describe('inline Needs Review actions', () => {
     await actOnReview(document, 1, 'Close');
     expect(chrome.tabs.remove).not.toHaveBeenCalled();
     expect(within(document.body).getByRole('alert').textContent).toMatch(/navigated elsewhere/);
+    setTabs([staleTab(1, { pendingUrl: 'https://review.test/new' })]);
+    await actOnReview(document, 1, 'Save & close');
+    expect(chrome.tabs.remove).not.toHaveBeenCalled();
+    expect(chrome.storage.local.set).not.toHaveBeenCalled();
     setTabs([staleTab(1, { audible: true })]);
     await actOnReview(document, 1, 'Save & close');
     expect(chrome.tabs.remove).not.toHaveBeenCalled();
@@ -765,5 +988,44 @@ describe('inline Needs Review actions', () => {
     expect(document.getElementById('openTabsSection').style.display).toBe('block');
     expect(document.activeElement.getAttribute('aria-label')).toBe('Collapse Review Test');
     expect(within(document.body).getByText('All reviewed for now')).toBeTruthy();
+  });
+});
+
+describe('Saved for Later titles', () => {
+  test.each(['card', 'search'])('keeps the full page title searchable after saving from %s', async source => {
+    vi.useFakeTimers({ now: reviewNow });
+    const url = 'https://github.com/foo/bar/pull/12';
+    const title = '修复新标签页搜索 · Pull Request #12 · foo/bar';
+    const { document, storage } = await loadDashboard({ tabs: [tab({ id: 1, url, title })] });
+    if (source === 'search') {
+      fireEvent.input(document.getElementById('tabSearch'), { target: { value: '修复' } });
+    }
+    const chip = document.querySelector('.page-chip[data-tab-id="1"]');
+    expect(chip.querySelector('.chip-text').textContent).toBe('foo/bar PR #12');
+    fireEvent.click(chip.querySelector('.chip-save'));
+    await flushAsyncWork();
+    expect(storage.deferred).toMatchObject([{ url, title }]);
+
+    fireEvent.click(document.querySelector('.deferred-checkbox'));
+    await flushAsyncWork();
+    vi.advanceTimersByTime(1100);
+    await flushAsyncWork();
+    fireEvent.click(document.getElementById('archiveToggle'));
+    const search = document.getElementById('archiveSearch');
+    fireEvent.input(search, { target: { value: 'no such page' } });
+    await flushAsyncWork();
+    expect(document.querySelector('.archive-item-title')).toBeNull();
+    fireEvent.input(search, { target: { value: '修复' } });
+    await flushAsyncWork();
+    expect(document.querySelector('.archive-item-title')?.href).toBe(url);
+  });
+
+  test('uses the URL when a reviewed tab has no title', async () => {
+    vi.useFakeTimers({ now: reviewNow });
+    const page = staleTab(1, { title: '' });
+    const { document, storage } = await loadDashboard({ tabs: [page] });
+    expandReview(document);
+    await actOnReview(document, page.id, 'Save & close');
+    expect(storage.deferred).toMatchObject([{ url: page.url, title: page.url }]);
   });
 });

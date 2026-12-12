@@ -25,10 +25,14 @@
 
 // All open tabs — populated by fetchOpenTabs()
 let openTabs = [];
+let tabQuerySequence = 0;
+let lastAppliedQuery = 0;
+// Groups reference the current tab objects. Only Needs Review takes a separate snapshot.
+let domainGroups = [];
 const FREED_FEEDBACK_MS = 6000;
 const REVIEW_INACTIVE_MS = 7 * 24 * 60 * 60 * 1000;
 const REVIEW_SNOOZE_MS = 30 * 24 * 60 * 60 * 1000;
-const optimisticSleepingTabIds = new Set();
+const optimisticSleepUrls = new Map();
 const freedFeedbackUntilByTabId = new Map();
 let freedFeedbackTimer = null;
 let reviewSnoozesByUrl = {};
@@ -54,10 +58,9 @@ function pruneExpiredFreedFeedback(now = Date.now()) {
 }
 
 function syncOpenTabFeedbackFlags(now = Date.now()) {
-  openTabs = openTabs.map(tab => {
-    const freedByTabOut = Boolean(tab.discarded && hasFreedFeedback(tab.id, now));
-    return tab.freedByTabOut === freedByTabOut ? tab : { ...tab, freedByTabOut };
-  });
+  for (const tab of openTabs) {
+    tab.freedByTabOut = tab.discarded && hasFreedFeedback(tab.id, now);
+  }
 }
 
 function scheduleFreedFeedbackCleanup() {
@@ -88,8 +91,8 @@ function scheduleFreedFeedbackCleanup() {
 function reconcileSleepTracking(chromeTabs, now = Date.now()) {
   const tabIds = new Set(chromeTabs.map(tab => tab.id).filter(id => id != null));
 
-  for (const tabId of optimisticSleepingTabIds) {
-    if (!tabIds.has(tabId)) optimisticSleepingTabIds.delete(tabId);
+  for (const tabId of optimisticSleepUrls.keys()) {
+    if (!tabIds.has(tabId)) optimisticSleepUrls.delete(tabId);
   }
 
   for (const tabId of freedFeedbackUntilByTabId.keys()) {
@@ -101,14 +104,12 @@ function reconcileSleepTracking(chromeTabs, now = Date.now()) {
   for (const tab of chromeTabs) {
     if (tab.id == null) continue;
 
-    if (tab.discarded) {
-      optimisticSleepingTabIds.delete(tab.id);
-      continue;
-    }
-
-    if (tab.active) {
-      optimisticSleepingTabIds.delete(tab.id);
+    const expectedUrl = optimisticSleepUrls.get(tab.id);
+    if (tab.active || (expectedUrl && !matchesCurrentUrl(tab, expectedUrl))) {
+      optimisticSleepUrls.delete(tab.id);
       freedFeedbackUntilByTabId.delete(tab.id);
+    } else if (tab.discarded) {
+      optimisticSleepUrls.delete(tab.id);
     }
   }
 }
@@ -174,46 +175,41 @@ function normalizeSystemMemoryInfo(info) {
 /**
  * fetchOpenTabs()
  *
- * Reads all currently open browser tabs directly from Chrome.
- * Sets the extensionId flag so we can identify Tab Out's own pages.
+ * Rebuild the groups and footer from one Chrome snapshot. Returns whether
+ * the rows changed, so sleep actions can update just the status indicators.
  */
 async function fetchOpenTabs() {
+  const request = ++tabQuerySequence;
+  let tabs;
   try {
-    const extensionId = chrome.runtime.id;
-    // The new URL for this page is now index.html (not newtab.html)
-    const newtabUrl = `chrome-extension://${extensionId}/index.html`;
-
-    const tabs = await chrome.tabs.query({});
-    const now = Date.now();
-    reconcileSleepTracking(tabs, now);
-    openTabs = tabs.map(t => {
-      const discarded = Boolean(t.discarded || optimisticSleepingTabIds.has(t.id));
-      return {
-        id:       t.id,
-        url:      t.url,
-        title:    t.title,
-        windowId: t.windowId,
-        index:    t.index,
-        active:   t.active,
-        audible:  t.audible,
-        pinned:   t.pinned,
-        lastAccessed: t.lastAccessed,
-        discarded,
-        frozen:    t.frozen,
-        autoDiscardable: t.autoDiscardable,
-        freedByTabOut: Boolean(discarded && hasFreedFeedback(t.id, now)),
-        // Flag Tab Out's own pages so we can detect duplicate new tabs
-        isTabOut: t.url === newtabUrl || t.url === 'chrome://newtab/',
-      };
-    });
-    scheduleFreedFeedbackCleanup();
+    tabs = await chrome.tabs.query({});
   } catch {
-    // chrome.tabs API unavailable (shouldn't happen in an extension page)
-    openTabs = [];
-    optimisticSleepingTabIds.clear();
-    freedFeedbackUntilByTabId.clear();
-    scheduleFreedFeedbackCleanup();
+    tabs = [];
   }
+  // Consecutive cleanup actions can finish out of order.
+  if (request < lastAppliedQuery) return false;
+  lastAppliedQuery = request;
+  const previous = openTabs;
+  const now = Date.now();
+  const newtabUrl = chrome.runtime.getURL('index.html');
+  reconcileSleepTracking(tabs, now);
+  openTabs = tabs.map(tab => {
+    const discarded = Boolean(tab.discarded || optimisticSleepUrls.has(tab.id));
+    return {
+      ...tab,
+      host: getTabHost(tab.url),
+      discarded,
+      freedByTabOut: discarded && hasFreedFeedback(tab.id, now),
+      isTabOut: tab.url === newtabUrl || tab.url === 'chrome://newtab/',
+    };
+  });
+  scheduleFreedFeedbackCleanup();
+  const realTabs = getRealTabs();
+  domainGroups = groupTabs(realTabs);
+  const statTabs = document.getElementById('statTabs');
+  if (statTabs) statTabs.textContent = realTabs.length;
+  return previous.length !== openTabs.length || openTabs.some((tab, i) =>
+    tab.id !== previous[i].id || tab.url !== previous[i].url || tab.title !== previous[i].title);
 }
 
 function renderPlayingTabs(tabs) {
@@ -319,31 +315,53 @@ async function focusTab(url) {
   await focusTabById(match.id);
 }
 
-/**
- * closeDuplicateTabs(urls, keepOne)
- *
- * Closes duplicate tabs for the given list of URLs.
- * keepOne=true → keep one copy of each, close the rest.
- * keepOne=false → close all copies.
- */
-async function closeDuplicateTabs(urls, keepOne = true) {
-  const allTabs = await chrome.tabs.query({});
-  const toClose = [];
+function matchesCurrentUrl(tab, url) {
+  return tab?.url === url && (!tab.pendingUrl || tab.pendingUrl === url);
+}
 
-  for (const url of urls) {
-    const matching = allTabs.filter(t => t.url === url);
-    if (keepOne) {
-      const keep = matching.find(t => t.active) || matching[0];
-      for (const tab of matching) {
-        if (tab.id !== keep.id) toClose.push(tab.id);
+// Validate the keep and close targets together, inside the lock shared by Tab Out pages.
+async function closeDuplicates(urls, selection = null) {
+  const displayed = new Map(openTabs.map(tab => [tab.id, tab.url]));
+  const close = async () => {
+    const tabs = await chrome.tabs.query({});
+    const toClose = [];
+    for (const url of urls) {
+      const copies = tabs.filter(tab => displayed.get(tab.id) === url && matchesCurrentUrl(tab, url));
+      if (copies.length < 2) continue;
+      if (selection) {
+        const { keepId, closeId } = selection;
+        if (duplicateReviewKeepTabIds.get(url) !== keepId || keepId === closeId) continue;
+        if (copies.some(tab => tab.id === keepId) && copies.some(tab => tab.id === closeId)) {
+          toClose.push(closeId);
+        }
+      } else {
+        const keep = copies.find(tab => tab.active) || copies[0];
+        for (const tab of copies) {
+          if (tab.id !== keep.id) toClose.push(tab.id);
+        }
       }
-    } else {
-      for (const tab of matching) toClose.push(tab.id);
     }
-  }
+    if (!toClose.length) return false;
+    await chrome.tabs.remove(selection ? toClose[0] : toClose);
+    return true;
+  };
 
-  if (toClose.length > 0) await chrome.tabs.remove(toClose);
+  let message;
+  try {
+    const closed = await (navigator.locks ? navigator.locks.request('tab-out-dedup', close) : close());
+    if (closed) {
+      playCloseSound();
+      message = selection ? 'Closed duplicate tab' : 'Closed duplicates, kept one copy each';
+    } else {
+      message = 'Tabs changed. No duplicates closed.';
+    }
+  } catch {
+    message = 'Could not close duplicate tabs';
+  }
   await fetchOpenTabs();
+  renderOpenTabsView();
+  if (!document.getElementById('duplicateReviewModal').hidden) renderDuplicateReview();
+  showToast(message);
 }
 
 function getDuplicateTabInfo(tabs) {
@@ -406,10 +424,10 @@ function renderDuplicateReview() {
     <div class="duplicate-review-groups">
       ${groups.map(group => {
         const previousKeepId = duplicateReviewKeepTabIds.get(group.url);
-        const keepTab = group.tabs.find(tab => String(tab.id) === previousKeepId)
+        const keepTab = group.tabs.find(tab => tab.id === previousKeepId)
           || group.tabs.find(tab => tab.active)
           || group.tabs[0];
-        duplicateReviewKeepTabIds.set(group.url, String(keepTab.id));
+        duplicateReviewKeepTabIds.set(group.url, keepTab.id);
 
         const title = cleanTitle(smartTitle(group.tabs[0].title, group.url));
         return `
@@ -421,7 +439,7 @@ function renderDuplicateReview() {
             <div class="duplicate-review-url">${escapeHtml(group.url)}</div>
             <div class="duplicate-review-tabs">
               ${group.tabs.map(tab => {
-                const isKeep = String(tab.id) === String(keepTab.id);
+                const isKeep = tab.id === keepTab.id;
                 const tabTitle = cleanTitle(smartTitle(tab.title, tab.url));
                 const safeTabId = escapeHtml(tab.id);
                 const safeUrl = escapeHtml(encodeURIComponent(group.url));
@@ -446,7 +464,7 @@ function renderDuplicateReview() {
 }
 
 async function openDuplicateReview() {
-  await fetchOpenTabs();
+  if (await fetchOpenTabs()) renderOpenTabsView();
   if (getDuplicateTabGroups(getRealTabs()).length === 0) {
     renderOpenTabsSectionCount();
     showToast('No duplicates found');
@@ -459,6 +477,7 @@ function canFreeMemoryFromTab(tab) {
   return Boolean(
     tab &&
     tab.id != null &&
+    (!tab.pendingUrl || tab.pendingUrl === tab.url) &&
     !tab.active &&
     !tab.discarded &&
     tab.autoDiscardable !== false &&
@@ -566,7 +585,7 @@ async function getReviewActionTarget(candidate) {
     showToast('This tab is already closed');
     return null;
   }
-  if (current.url !== candidate.url) throw new Error('This tab has navigated elsewhere. Refresh Tab Out before reviewing it.');
+  if (!matchesCurrentUrl(current, candidate.url)) throw new Error('This tab has navigated elsewhere. Refresh Tab Out before reviewing it.');
   if (current.active || current.pinned || current.audible) {
     throw new Error('This tab is now active, pinned, or playing audio. Try again after its state changes.');
   }
@@ -711,41 +730,54 @@ async function undoReviewAction() {
   }
 }
 
-function markTabsAsSleeping(tabIds) {
-  const now = Date.now();
-  openTabs = openTabs.map(tab => {
-    if (!tabIds.has(tab.id)) return tab;
-    return {
-      ...tab,
-      discarded: true,
-      freedByTabOut: hasFreedFeedback(tab.id, now),
-    };
-  });
-}
-
-async function discardTabsInBackground(tabIds) {
-  for (const tabId of tabIds) {
-    try {
-      await chrome.tabs.discard(tabId);
-    } catch (err) {
-      console.warn('[tab-out] Could not discard tab:', tabId, err);
+async function discardTabsInBackground(candidates) {
+  let changed = false;
+  for (const { id, url } of candidates) {
+    // A later item in the queue may have changed while Chrome discarded earlier tabs.
+    const live = await getLiveTab(id, url);
+    if (!canFreeMemoryFromTab(live) || optimisticSleepUrls.get(id) !== url) {
+      if (optimisticSleepUrls.get(id) === url) {
+        optimisticSleepUrls.delete(id);
+        freedFeedbackUntilByTabId.delete(id);
+      }
+      changed = true;
+      continue;
     }
+    try {
+      const sleeping = await chrome.tabs.discard(id);
+      // Chrome can replace the tab during discard. Follow only the exact
+      // replacement it returned, never another open copy of the same URL.
+      if (sleeping?.id != null && sleeping.id !== id) {
+        changed = true;
+        if (!sleeping.discarded || !matchesCurrentUrl(sleeping, url)) continue;
+        const until = freedFeedbackUntilByTabId.get(id);
+        if (until) freedFeedbackUntilByTabId.set(sleeping.id, until);
+        const candidate = findReviewTab(id);
+        if (candidate?.url === url) candidate.id = sleeping.id;
+      }
+    } catch (err) {
+      console.warn('[tab-out] Could not discard tab:', id, err);
+    }
+  }
+  if (changed) {
+    await fetchOpenTabs();
+    renderOpenTabsView();
   }
 }
 
 function sleepTabsOptimistically(tabs) {
   const candidates = getFreeMemoryCandidates(tabs);
-  const candidateIds = new Set(candidates.map(tab => tab.id));
   const feedbackUntil = Date.now() + FREED_FEEDBACK_MS;
 
-  for (const tabId of candidateIds) {
-    optimisticSleepingTabIds.add(tabId);
-    freedFeedbackUntilByTabId.set(tabId, feedbackUntil);
+  for (const tab of candidates) {
+    optimisticSleepUrls.set(tab.id, tab.url);
+    freedFeedbackUntilByTabId.set(tab.id, feedbackUntil);
+    tab.discarded = true;
+    tab.freedByTabOut = true;
   }
 
-  markTabsAsSleeping(candidateIds);
   scheduleFreedFeedbackCleanup();
-  void discardTabsInBackground(candidateIds);
+  void discardTabsInBackground(candidates);
 
   return {
     candidates: candidates.length,
@@ -778,7 +810,7 @@ async function closeTabOutDupes() {
     tabOutTabs[0];
   const toClose = tabOutTabs.filter(t => t.id !== keep.id).map(t => t.id);
   if (toClose.length > 0) await chrome.tabs.remove(toClose);
-  await fetchOpenTabs();
+  if (await fetchOpenTabs()) renderOpenTabsView();
 }
 
 
@@ -803,12 +835,6 @@ async function closeTabOutDupes() {
    ]
    ---------------------------------------------------------------- */
 
-/**
- * saveTabForLater(tab)
- *
- * Saves a single tab to the "Saved for Later" list in chrome.storage.local.
- * @param {{ url: string, title: string }} tab
- */
 let savedTabsWriteQueue = Promise.resolve();
 
 function updateSavedTabs(update) {
@@ -826,6 +852,7 @@ function updateSavedTabs(update) {
   return operation;
 }
 
+/** Save the browser's original title so archive searches can match terms omitted from the chip. */
 async function saveTabForLater(tab) {
   return updateSavedTabs(deferred => {
     const existing = deferred.find(item => item.url === tab.url && !item.completed && !item.dismissed);
@@ -833,7 +860,7 @@ async function saveTabForLater(tab) {
     const item = {
       id:        crypto.randomUUID(),
       url:       tab.url,
-      title:     tab.title,
+      title:     tab.title || tab.url,
       savedAt:   new Date().toISOString(),
       completed: false,
       dismissed: false,
@@ -1015,25 +1042,6 @@ function shootConfetti(x, y) {
 }
 
 /**
- * animateCardOut(card)
- *
- * Smoothly removes a mission card: fade + scale down, then confetti.
- * After the animation, checks if the grid is now empty.
- */
-function animateCardOut(card) {
-  if (!card) return;
-
-  const rect = card.getBoundingClientRect();
-  shootConfetti(rect.left + rect.width / 2, rect.top + rect.height / 2);
-
-  card.classList.add('closing');
-  setTimeout(() => {
-    card.remove();
-    checkAndShowEmptyState();
-  }, 300);
-}
-
-/**
  * showToast(message)
  *
  * Brief pop-up notification at the bottom of the screen.
@@ -1045,19 +1053,8 @@ function showToast(message) {
   setTimeout(() => toast.classList.remove('visible'), 2500);
 }
 
-/**
- * checkAndShowEmptyState()
- *
- * Shows a cheerful "Inbox zero" message when all domain cards are gone.
- */
-function checkAndShowEmptyState() {
-  const missionsEl = document.getElementById('openTabsMissions');
-  if (!missionsEl) return;
-
-  const remaining = missionsEl.querySelectorAll('.mission-card:not(.closing)').length;
-  if (remaining > 0) return;
-
-  missionsEl.innerHTML = `
+function renderEmptyState() {
+  return `
     <div class="missions-empty-state">
       <div class="empty-checkmark">
         <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" stroke-width="1.5" stroke="currentColor">
@@ -1068,9 +1065,6 @@ function checkAndShowEmptyState() {
       <div class="empty-subtitle">You're free.</div>
     </div>
   `;
-
-  const countEl = document.getElementById('openTabsSectionCount');
-  if (countEl) countEl.textContent = '0 domains';
 }
 
 /**
@@ -1308,11 +1302,6 @@ const ICONS = {
 };
 
 
-/* ----------------------------------------------------------------
-   IN-MEMORY STORE FOR OPEN-TAB GROUPS
-   ---------------------------------------------------------------- */
-let domainGroups = [];
-
 function renderFreeMemoryButton(tabs, action, label, attrs = '') {
   const count = getFreeMemoryCandidates(tabs).length;
   if (count === 0) return '';
@@ -1326,7 +1315,7 @@ function renderFreeMemoryButton(tabs, action, label, attrs = '') {
 }
 
 function getDomainCardId(domain) {
-  return 'domain-' + domain.replace(/[^a-z0-9]/g, '-');
+  return 'domain-' + encodeURIComponent(domain);
 }
 
 function renderReviewCandidate(tab, group) {
@@ -1430,16 +1419,7 @@ function renderNeedsReviewMount({ hidden = Boolean(getTabSearchQuery()) } = {}) 
  * pages, about:blank, etc.
  */
 function getRealTabs() {
-  return openTabs.filter(t => {
-    const url = t.url || '';
-    return (
-      !url.startsWith('chrome://') &&
-      !url.startsWith('chrome-extension://') &&
-      !url.startsWith('about:') &&
-      !url.startsWith('edge://') &&
-      !url.startsWith('brave://')
-    );
-  });
+  return openTabs.filter(tab => tab.host);
 }
 
 /**
@@ -1620,7 +1600,7 @@ function renderTabChip(tab, groupDomain, urlCounts = {}, { showDomain = false } 
       ${domainMeta}
     </span>
     <div class="chip-actions">
-      <button class="chip-action chip-save" data-action="defer-single-tab" data-tab-url="${safeUrl}" data-tab-title="${safeTitle}" title="Save for later">
+      <button class="chip-action chip-save" data-action="defer-single-tab" data-tab-url="${safeUrl}" title="Save for later">
         <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" stroke-width="2" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" d="M17.593 3.322c1.1.128 1.907 1.077 1.907 2.185V21L12 17.25 4.5 21V5.507c0-1.108.806-2.057 1.907-2.185a48.507 48.507 0 0 1 11.186 0Z" /></svg>
       </button>
       <button class="chip-action chip-close" data-action="close-single-tab" data-tab-url="${safeUrl}" title="Close this tab">
@@ -1653,14 +1633,6 @@ function getTabSearchResults(query = getTabSearchQuery()) {
   });
 }
 
-function getTabSearchDomain(tab) {
-  try {
-    return tab.url?.startsWith('file://') ? 'local-files' : new URL(tab.url).hostname;
-  } catch {
-    return '';
-  }
-}
-
 function renderTabSearchResults(query = getTabSearchQuery()) {
   const matchingTabs = getTabSearchResults(query);
   if (matchingTabs.length === 0) {
@@ -1671,7 +1643,7 @@ function renderTabSearchResults(query = getTabSearchQuery()) {
   for (const tab of matchingTabs) urlCounts[tab.url] = (urlCounts[tab.url] || 0) + 1;
   const chips = matchingTabs.map(tab => renderTabChip(
     tab,
-    getTabSearchDomain(tab),
+    tab.host,
     urlCounts,
     { showDomain: true }
   )).join('');
@@ -1689,25 +1661,50 @@ function renderTabSearchResults(query = getTabSearchQuery()) {
     </div>`;
 }
 
+// Refresh counts and representatives without replaying every card's entrance animation.
+function renderDomainCards(container) {
+  const cards = new Map([...container.querySelectorAll('.domain-card')].map(card => [card.dataset.domainId, card]));
+  if (!cards.size) {
+    container.innerHTML = domainGroups.map(group => renderDomainCard(group)).join('');
+    return;
+  }
+
+  const template = document.createElement('template');
+  for (const group of domainGroups) {
+    const key = getDomainCardId(group.domain);
+    const card = cards.get(key);
+    if (!card) {
+      container.insertAdjacentHTML('beforeend', renderDomainCard(group));
+      continue;
+    }
+    cards.delete(key);
+    const expanded = card.dataset.expanded === 'true';
+    template.innerHTML = renderDomainCard(group, expanded);
+    const next = template.content.firstElementChild;
+    if (!card.isEqualNode(next)) {
+      card.className = next.className;
+      card.replaceChildren(...next.childNodes);
+    }
+  }
+  for (const card of cards.values()) card.remove();
+}
+
 function renderOpenTabsView() {
   const openTabsSection = document.getElementById('openTabsSection');
   const openTabsMissionsEl = document.getElementById('openTabsMissions');
   const openTabsSectionTitle = document.getElementById('openTabsSectionTitle');
   if (!openTabsSection || !openTabsMissionsEl) return;
 
-  if (domainGroups.length === 0 && getReviewSessionGroups().length === 0) {
-    openTabsSection.style.display = 'none';
-    return;
-  }
+  if (!domainGroups.length && !getReviewSessionGroups().length && openTabsSection.style.display === 'none') return;
 
   const query = getTabSearchQuery();
   if (openTabsSectionTitle) openTabsSectionTitle.textContent = 'Open tabs';
   renderOpenTabsSectionCount();
   openTabsMissionsEl.classList.toggle('search-active', Boolean(query));
   renderNeedsReviewMount({ hidden: Boolean(query) });
-  openTabsMissionsEl.innerHTML = query
-    ? renderTabSearchResults(query)
-    : domainGroups.map(g => renderDomainCard(g)).join('');
+  if (query) openTabsMissionsEl.innerHTML = renderTabSearchResults(query);
+  else if (!domainGroups.length) openTabsMissionsEl.innerHTML = renderEmptyState();
+  else renderDomainCards(openTabsMissionsEl);
   openTabsSection.style.display = 'block';
 }
 
@@ -1763,13 +1760,6 @@ function renderOpenTabsSectionCount() {
   ].filter(Boolean).join(' &nbsp;&middot;&nbsp; ');
 }
 
-function getCurrentTabsForGroup(group, { fallbackToSnapshot = false } = {}) {
-  const tabsById = new Map(openTabs.map(tab => [tab.id, tab]));
-  return (group.tabs || [])
-    .map(tab => tabsById.get(tab.id) || (fallbackToSnapshot ? tab : null))
-    .filter(Boolean);
-}
-
 function updateDomainFreeMemoryButton(group) {
   const stableId = getDomainCardId(group.domain);
   const card = document.querySelector(`.mission-card[data-domain-id="${stableId}"]`);
@@ -1777,7 +1767,7 @@ function updateDomainFreeMemoryButton(group) {
   if (!actions) return;
 
   const nextHtml = renderFreeMemoryButton(
-    getCurrentTabsForGroup(group, { fallbackToSnapshot: true }),
+    group.tabs,
     'free-memory-domain',
     (count, noun) => `Sleep ${count} ${noun}`,
     `data-domain-id="${stableId}"`
@@ -1793,15 +1783,14 @@ function updateDomainFreeMemoryButton(group) {
   }
 }
 
-function refreshSleepActionUi(changedGroup = null) {
+function refreshSleepActionUi(membershipChanged) {
+  if (membershipChanged) {
+    renderOpenTabsView();
+    return;
+  }
   updateVisibleTabStates();
   renderOpenTabsSectionCount();
-
-  if (changedGroup) {
-    updateDomainFreeMemoryButton(changedGroup);
-  } else {
-    domainGroups.forEach(updateDomainFreeMemoryButton);
-  }
+  domainGroups.forEach(updateDomainFreeMemoryButton);
 }
 
 function getSleepToast(result, label) {
@@ -1835,7 +1824,7 @@ function buildOverflowChips(hiddenTabs, urlCounts = {}) {
  * Builds the HTML for one domain group card.
  * group = { domain: string, tabs: [{ url, title, id, windowId, active }] }
  */
-function renderDomainCard(group) {
+function renderDomainCard(group, expanded = false) {
   const tabs      = group.tabs || [];
   const tabCount  = tabs.length;
   const isLanding = group.domain === '__landing-pages__';
@@ -1866,7 +1855,7 @@ function renderDomainCard(group) {
     if (!seen.has(tab.url)) { seen.add(tab.url); uniqueTabs.push(tab); }
   }
 
-  const visibleTabs = uniqueTabs.slice(0, 8);
+  const visibleTabs = expanded ? uniqueTabs : uniqueTabs.slice(0, 8);
   const extraCount  = uniqueTabs.length - visibleTabs.length;
 
   const pageChips = visibleTabs.map(tab => {
@@ -2045,9 +2034,13 @@ async function renderStaticDashboard() {
 
   // --- Fetch tabs ---
   await Promise.all([fetchOpenTabs(), loadReviewSnoozes()]);
-  const realTabs = getRealTabs();
+  renderOpenTabsView();
+  await renderSystemMemoryPanel();
+  checkTabOutDupes();
+  await renderDeferredColumn();
+}
 
-  // --- Group tabs by domain ---
+function groupTabs(realTabs) {
   // Landing pages (Gmail inbox, Twitter home, etc.) get their own special group
   // so they can be closed together without affecting content tabs on the same domain.
   const LANDING_PAGE_PATTERNS = [
@@ -2080,8 +2073,7 @@ async function renderStaticDashboard() {
     } catch { return false; }
   }
 
-  domainGroups = [];
-  const groupMap    = {};
+  const groupMap    = Object.create(null);
   const landingTabs = [];
 
   // Custom group rules from config.local.js (if any)
@@ -2120,14 +2112,7 @@ async function renderStaticDashboard() {
         continue;
       }
 
-      let hostname;
-      if (tab.url && tab.url.startsWith('file://')) {
-        hostname = 'local-files';
-      } else {
-        hostname = new URL(tab.url).hostname;
-      }
-      if (!hostname) continue;
-
+      const hostname = tab.host;
       if (!groupMap[hostname]) groupMap[hostname] = { domain: hostname, tabs: [] };
       groupMap[hostname].tabs.push(tab);
     } catch {
@@ -2147,7 +2132,7 @@ async function renderStaticDashboard() {
     if (landingHostnames.has(domain)) return true;
     return landingSuffixes.some(s => domain.endsWith(s));
   }
-  domainGroups = Object.values(groupMap).sort((a, b) => {
+  return Object.values(groupMap).sort((a, b) => {
     const aIsLanding = a.domain === '__landing-pages__';
     const bIsLanding = b.domain === '__landing-pages__';
     if (aIsLanding !== bIsLanding) return aIsLanding ? -1 : 1;
@@ -2158,22 +2143,6 @@ async function renderStaticDashboard() {
 
     return b.tabs.length - a.tabs.length;
   });
-
-  // --- Render open tabs ---
-  renderOpenTabsView();
-
-  // --- Footer stats ---
-  const statTabs = document.getElementById('statTabs');
-  if (statTabs) statTabs.textContent = openTabs.length;
-
-  // --- System memory snapshot ---
-  await renderSystemMemoryPanel();
-
-  // --- Check for duplicate Tab Out tabs ---
-  checkTabOutDupes();
-
-  // --- Render "Saved for Later" column ---
-  await renderDeferredColumn();
 }
 
 async function renderDashboard() {
@@ -2214,26 +2183,30 @@ document.addEventListener('input', (e) => {
   renderOpenTabsView();
 });
 
-async function getLiveSearchTab(tabId, url) {
+async function getLiveTab(tabId, url) {
   if (!Number.isInteger(tabId) || tabId < 0 || !url) return null;
   try {
     const tab = await chrome.tabs.get(tabId);
     // A navigation in progress can still report the old committed URL.
-    return tab.url === url && (!tab.pendingUrl || tab.pendingUrl === url) ? tab : null;
+    return matchesCurrentUrl(tab, url) ? tab : null;
   } catch {
     return null;
   }
 }
 
-async function handleSearchTabAction(action, chip, actionEl) {
+async function handleTabAction(action, chip) {
   const tabId = chip.dataset.tabId ? Number(chip.dataset.tabId) : NaN;
   const url = chip.dataset.tabUrl;
+  const saving = action === 'defer-single-tab';
   const refreshWithToast = async message => {
-    await renderStaticDashboard();
+    await fetchOpenTabs();
+    renderOpenTabsView();
+    if (saving) await renderDeferredColumn();
     showToast(message);
   };
 
-  if (!await getLiveSearchTab(tabId, url)) {
+  const tab = await getLiveTab(tabId, url);
+  if (!tab) {
     await refreshWithToast('This tab changed or closed');
     return;
   }
@@ -2247,17 +2220,16 @@ async function handleSearchTabAction(action, chip, actionEl) {
     return;
   }
 
-  const saving = action === 'defer-single-tab';
   if (saving) {
     try {
-      await saveTabForLater({ url, title: actionEl.dataset.tabTitle || url });
+      await saveTabForLater(tab);
     } catch {
       showToast('Failed to save tab');
       return;
     }
 
     // The selected tab may have navigated while the saved-list write was pending.
-    if (!await getLiveSearchTab(tabId, url)) {
+    if (!await getLiveTab(tabId, url)) {
       await refreshWithToast('Saved for later; this tab changed or closed');
       return;
     }
@@ -2275,6 +2247,16 @@ async function handleSearchTabAction(action, chip, actionEl) {
     shootConfetti(rect.left + rect.width / 2, rect.top + rect.height / 2);
     playCloseSound();
   }
+  const card = chip.closest('.domain-card');
+  if (card && chip.animate) {
+    const last = card.querySelector('.mission-page-count').textContent === '1';
+    const target = last ? card : chip;
+    const animation = target.animate(
+      [{ opacity: 1, transform: 'scale(1)' }, { opacity: 0, transform: last ? 'scale(0.9)' : 'scale(0.8)' }],
+      { duration: last ? 250 : 200, easing: 'ease' }
+    );
+    await animation.finished.catch(() => {});
+  }
   await refreshWithToast(saving ? 'Saved for later' : 'Tab closed');
 }
 
@@ -2285,10 +2267,11 @@ document.addEventListener('click', async (e) => {
 
   const action = actionEl.dataset.action;
 
-  // Search renders individual tabs; grouped cards retain their URL-level actions.
-  const searchChip = actionEl.closest('.search-results-card .page-chip');
-  if (searchChip && ['focus-tab', 'close-single-tab', 'defer-single-tab'].includes(action)) {
-    await handleSearchTabAction(action, searchChip, actionEl);
+  // Grouped rows still focus by URL, but destructive actions always use an exact ID.
+  const chip = actionEl.closest('.page-chip[data-tab-id]');
+  if (chip && (action === 'close-single-tab' || action === 'defer-single-tab' ||
+      (action === 'focus-tab' && chip.closest('.search-results-card')))) {
+    await handleTabAction(action, chip);
     return;
   }
 
@@ -2377,33 +2360,25 @@ document.addEventListener('click', async (e) => {
   if (action === 'keep-duplicate-tab') {
     const url = decodeURIComponent(actionEl.dataset.duplicateUrl || '');
     if (!url || !actionEl.dataset.tabId) return;
-    duplicateReviewKeepTabIds.set(url, actionEl.dataset.tabId);
+    duplicateReviewKeepTabIds.set(url, Number(actionEl.dataset.tabId));
     renderDuplicateReview();
     return;
   }
 
   if (action === 'close-duplicate-tab') {
     const url = decodeURIComponent(actionEl.dataset.duplicateUrl || '');
-    const tabId = Number(actionEl.dataset.tabId);
-    const keepTabId = duplicateReviewKeepTabIds.get(url);
-    if (!url || !Number.isFinite(tabId) || String(tabId) === keepTabId) return;
-
-    await chrome.tabs.remove(tabId);
-    playCloseSound();
-    await fetchOpenTabs();
-    renderDuplicateReview();
-    void renderDashboard();
-    showToast('Closed duplicate tab');
+    const closeId = Number(actionEl.dataset.tabId);
+    const keepId = duplicateReviewKeepTabIds.get(url);
+    if (!url || !Number.isInteger(closeId) || !Number.isInteger(keepId) || closeId === keepId) return;
+    await closeDuplicates([url], { keepId, closeId });
     return;
   }
 
-  const card = actionEl.closest('.mission-card');
-
   // ---- Free memory from all eligible inactive tabs ----
   if (action === 'free-memory-all') {
-    await fetchOpenTabs();
+    const membershipChanged = await fetchOpenTabs();
     const result = sleepTabsOptimistically(getRealTabs());
-    refreshSleepActionUi();
+    refreshSleepActionUi(membershipChanged);
     refreshSystemMemoryAfterSleep();
     showToast(getSleepToast(result, 'inactive tab'));
     return;
@@ -2412,15 +2387,16 @@ document.addEventListener('click', async (e) => {
   // ---- Free memory from eligible inactive tabs in one domain group ----
   if (action === 'free-memory-domain') {
     const domainId = actionEl.dataset.domainId;
-    const group    = domainGroups.find(g => {
-      return getDomainCardId(g.domain) === domainId;
-    });
+    const group = domainGroups.find(g => getDomainCardId(g.domain) === domainId);
     if (!group) return;
 
     const groupLabel = group.domain === '__landing-pages__' ? 'Homepages' : (group.label || friendlyDomain(group.domain));
-    await fetchOpenTabs();
-    const result = sleepTabsOptimistically(getCurrentTabsForGroup(group));
-    refreshSleepActionUi(group);
+    const membershipChanged = await fetchOpenTabs();
+    const current = domainGroups.find(g => g.domain === group.domain);
+    // Only sleep pages that were in the clicked group and are still there.
+    const seen = new Map(group.tabs.map(tab => [tab.id, tab.url]));
+    const result = sleepTabsOptimistically((current?.tabs || []).filter(tab => seen.get(tab.id) === tab.url));
+    refreshSleepActionUi(membershipChanged);
     refreshSystemMemoryAfterSleep();
     showToast(getSleepToast(result, `${groupLabel} tab`));
     return;
@@ -2430,6 +2406,7 @@ document.addEventListener('click', async (e) => {
   if (action === 'expand-chips') {
     const overflowContainer = actionEl.parentElement.querySelector('.page-chips-overflow');
     if (overflowContainer) {
+      actionEl.closest('.domain-card').dataset.expanded = 'true';
       overflowContainer.style.display = 'contents';
       actionEl.remove();
     }
@@ -2449,103 +2426,6 @@ document.addEventListener('click', async (e) => {
   if (action === 'focus-tab') {
     const tabUrl = actionEl.dataset.tabUrl;
     if (tabUrl) await focusTab(tabUrl);
-    return;
-  }
-
-  // ---- Close a single tab ----
-  if (action === 'close-single-tab') {
-    e.stopPropagation(); // don't trigger parent chip's focus-tab
-    const tabUrl = actionEl.dataset.tabUrl;
-    if (!tabUrl) return;
-
-    // Close the tab in Chrome directly
-    const allTabs = await chrome.tabs.query({});
-    const match   = allTabs.find(t => t.url === tabUrl);
-    if (match) await chrome.tabs.remove(match.id);
-    await fetchOpenTabs();
-
-    if (getTabSearchQuery()) {
-      const chip = actionEl.closest('.page-chip');
-      if (chip) {
-        const rect = chip.getBoundingClientRect();
-        shootConfetti(rect.left + rect.width / 2, rect.top + rect.height / 2);
-      }
-      playCloseSound();
-      await renderStaticDashboard();
-      showToast('Tab closed');
-      return;
-    }
-
-    playCloseSound();
-
-    // Animate the chip row out
-    const chip = actionEl.closest('.page-chip');
-    if (chip) {
-      const rect = chip.getBoundingClientRect();
-      shootConfetti(rect.left + rect.width / 2, rect.top + rect.height / 2);
-      chip.style.transition = 'opacity 0.2s, transform 0.2s';
-      chip.style.opacity    = '0';
-      chip.style.transform  = 'scale(0.8)';
-      setTimeout(() => {
-        chip.remove();
-        // If the card now has no tabs, remove it too
-        const parentCard = document.querySelector('.mission-card:has(.mission-pages:empty)');
-        if (parentCard) animateCardOut(parentCard);
-        document.querySelectorAll('.mission-card').forEach(c => {
-          if (c.querySelectorAll('.page-chip[data-action="focus-tab"]').length === 0) {
-            animateCardOut(c);
-          }
-        });
-      }, 200);
-    }
-
-    // Update footer
-    const statTabs = document.getElementById('statTabs');
-    if (statTabs) statTabs.textContent = openTabs.length;
-
-    showToast('Tab closed');
-    return;
-  }
-
-  // ---- Save a single tab for later (then close it) ----
-  if (action === 'defer-single-tab') {
-    e.stopPropagation();
-    const tabUrl   = actionEl.dataset.tabUrl;
-    const tabTitle = actionEl.dataset.tabTitle || tabUrl;
-    if (!tabUrl) return;
-
-    // Save to chrome.storage.local
-    try {
-      await saveTabForLater({ url: tabUrl, title: tabTitle });
-    } catch (err) {
-      console.error('[tab-out] Failed to save tab:', err);
-      showToast('Failed to save tab');
-      return;
-    }
-
-    // Close the tab in Chrome
-    const allTabs = await chrome.tabs.query({});
-    const match   = allTabs.find(t => t.url === tabUrl);
-    if (match) await chrome.tabs.remove(match.id);
-    await fetchOpenTabs();
-
-    if (getTabSearchQuery()) {
-      await renderStaticDashboard();
-      showToast('Saved for later');
-      return;
-    }
-
-    // Animate chip out
-    const chip = actionEl.closest('.page-chip');
-    if (chip) {
-      chip.style.transition = 'opacity 0.2s, transform 0.2s';
-      chip.style.opacity    = '0';
-      chip.style.transform  = 'scale(0.8)';
-      setTimeout(() => chip.remove(), 200);
-    }
-
-    showToast('Saved for later');
-    await renderDeferredColumn();
     return;
   }
 
@@ -2595,36 +2475,8 @@ document.addEventListener('click', async (e) => {
     const urls = urlsEncoded.split(',').map(u => decodeURIComponent(u)).filter(Boolean);
     if (urls.length === 0) return;
 
-    await closeDuplicateTabs(urls, true);
-    playCloseSound();
-
-    // Hide the dedup button
-    actionEl.style.transition = 'opacity 0.2s';
-    actionEl.style.opacity    = '0';
-    setTimeout(() => actionEl.remove(), 200);
-
-    // Remove dupe badges from the card
-    if (card) {
-      card.querySelectorAll('.chip-dupe-badge').forEach(b => {
-        b.style.transition = 'opacity 0.2s';
-        b.style.opacity    = '0';
-        setTimeout(() => b.remove(), 200);
-      });
-      card.querySelectorAll('.open-tabs-badge').forEach(badge => {
-        if (badge.textContent.includes('duplicate')) {
-          badge.style.transition = 'opacity 0.2s';
-          badge.style.opacity    = '0';
-          setTimeout(() => badge.remove(), 200);
-        }
-      });
-      card.classList.remove('has-amber-bar');
-      card.classList.add('has-neutral-bar');
-    }
-
-    showToast('Closed duplicates, kept one copy each');
-    return;
+    await closeDuplicates(urls);
   }
-
 });
 
 // ---- Archive toggle — expand/collapse the archive section ----
