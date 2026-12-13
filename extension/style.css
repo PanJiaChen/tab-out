@@ -558,6 +558,15 @@ html { scroll-padding-top: var(--head-height, 172px); }
   display: inline-flex;
 }
 
+.search-results-card .page-chip.is-search-current,
+.saved-card .deferred-item.is-search-current {
+  background: rgba(200, 113, 58, 0.1);
+  outline: 1px solid rgba(200, 113, 58, 0.45);
+  outline-offset: -1px;
+  border-radius: 8px;
+  scroll-margin-block: 8px;
+}
+
 /* ---- Responsive dashboard and mast ---- */
 @media (max-width: 1339px) {
   :root { --columns: 3; --gap: 15px; }
@@ -719,7 +728,39 @@ html { scroll-padding-top: var(--head-height, 172px); }
   background: var(--badge-bg);
 }
 
-.mission-top .deduplicate:hover,
+.mission-top .deduplicate:hover {
+  border-color: rgba(179, 90, 90, 0.2);
+  background: rgba(179, 90, 90, 0.11);
+  color: var(--accent-rose);
+}
+
+.domain-card .mission-top { position: relative; }
+.dedup-control { display: inline-flex; }
+
+/* Keep the path to the tooltip open without covering adjacent buttons. */
+.dedup-control:has(.dedup-tooltip:not([hidden])) {
+  margin-block: -10px;
+  padding-block: 10px;
+}
+
+.dedup-tooltip {
+  position: absolute;
+  z-index: 2;
+  top: 100%;
+  right: -5px;
+  width: max-content;
+  max-width: 100%;
+  padding: 9px 12px;
+  border-radius: 8px;
+  background: var(--ink);
+  color: var(--warm-gray);
+  box-shadow: 0 4px 16px rgba(26, 22, 19, 0.16);
+  font: 400 12px/1.5 var(--font-body);
+}
+
+.dedup-tooltip strong { display: block; color: var(--paper); font-size: 13px; }
+.dedup-tooltip.above { top: auto; bottom: 100%; }
+
 .chip-close:hover {
   background: rgba(179, 90, 90, 0.08);
   color: var(--accent-rose);
@@ -798,15 +839,30 @@ html { scroll-padding-top: var(--head-height, 172px); }
 }
 
 .search-results-card .page-chip,
-.domain-card[data-filtered] .chip-has-dupes {
+.domain-card[data-filtered] .chip-has-dupes,
+.page-chip[data-inline-copy] {
   min-height: 46px;
 }
 
+.chip-copies:has([data-inline-copy]) {
+  background: rgba(200, 113, 58, 0.04);
+  border-radius: 7px;
+  box-shadow: inset 2px 0 rgba(200, 113, 58, 0.32);
+}
+
 .chip-dupe-badge {
+  border: 0;
+  cursor: pointer;
   margin-right: 3px;
+  font-family: inherit;
   font-size: 11px;
   font-weight: 600;
-  line-height: 21px;
+  line-height: 24px;
+}
+
+.chip-dupe-badge:hover,
+.chip-dupe-badge[aria-expanded="true"] {
+  background: rgba(200, 113, 58, 0.16);
 }
 
 /* Keep the status marker below the icon without shifting the title baseline. */
@@ -1221,7 +1277,15 @@ html { scroll-padding-top: var(--head-height, 172px); }
 
 .review-undo-toast[hidden] { display: none; }
 .review-undo-toast.visible { pointer-events: auto; }
-.review-undo-toast { max-width: calc(100vw - 32px); }
+.review-undo-toast { width: max-content; max-width: calc(100vw - 32px); }
+.duplicate-review-dialog .review-undo-toast {
+  position: static;
+  flex-shrink: 0;
+  max-width: 100%;
+  margin: 12px auto 0;
+  padding: 8px 12px;
+  transform: none;
+}
 .review-undo-toast button {
   border: 1px solid rgba(248, 245, 240, 0.4);
   border-radius: 4px;

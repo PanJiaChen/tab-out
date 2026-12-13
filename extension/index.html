@@ -21,7 +21,9 @@
         <button class="tab-search-trigger" type="button" data-action="focus-tab-search" aria-label="Focus Tab Search">
           <svg class="tab-search-icon" aria-hidden="true" xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" stroke-width="1.8" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" d="m21 21-4.35-4.35m2.1-5.4a7.5 7.5 0 1 1-15 0 7.5 7.5 0 0 1 15 0Z" /></svg>
         </button>
-        <input type="search" id="tabSearch" placeholder="Title or URL" aria-label="Search open tabs" autocomplete="off" spellcheck="false">
+        <input type="search" id="tabSearch" placeholder="Title or URL" aria-label="Search open tabs"
+          aria-controls="openTabsMissions" aria-description="Use the up and down arrows to choose a result. Press Enter to open it or Escape to clear the search."
+          autocomplete="off" spellcheck="false">
         <button class="tab-search-clear" type="button" data-action="clear-tab-search" aria-label="Clear search" title="Clear search">
           <svg aria-hidden="true" xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" stroke-width="2.5" stroke="currentColor"><path stroke-linecap="round" d="M6 6l12 12M18 6 6 18" /></svg>
         </button>
@@ -141,7 +143,7 @@
 
 <div class="toast review-undo-toast" id="reviewUndoToast" role="status" hidden>
   <span id="reviewUndoText"></span>
-  <button id="reviewUndoButton" type="button" data-action="undo-review" title="Reopen the last closed page (available for 10 seconds)">Undo</button>
+  <button id="reviewUndoButton" type="button" data-action="undo-close" title="Reopen closed tabs in the background within 10 seconds">Undo</button>
 </div>
 
 <div class="duplicate-review-backdrop" id="duplicateReviewModal" hidden>
@@ -163,6 +165,13 @@
 
 <!-- Main dashboard logic — loads last so the DOM is ready -->
 <script src="tab-scope.js"></script>
+<script src="presentation.js"></script>
+<script src="tabs.js"></script>
+<script src="saved.js"></script>
+<script src="review.js"></script>
+<script src="search.js"></script>
+<script src="cards.js"></script>
+<script src="cleanup.js"></script>
 <script src="app.js"></script>
 </body>
 </html>

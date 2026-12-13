@@ -6,7 +6,6 @@ import { URL } from 'node:url';
 import { setImmediate as nextTurn } from 'node:timers/promises';
 
 const indexPath = new URL('../extension/index.html', import.meta.url);
-const appPath = new URL('../extension/app.js', import.meta.url);
 const extensionUrl = 'chrome-extension://tab-out-test/index.html';
 const gib = 1024 ** 3;
 const reviewNow = new Date('2026-09-06T12:00:00Z');
@@ -55,8 +54,6 @@ function tab(overrides) {
 
 async function loadDashboard({ tabs: initialTabs, deferred = [] }) {
   const html = await readFile(indexPath, 'utf8');
-  const scopeSource = await readFile(new URL('tab-scope.js', appPath), 'utf8');
-  const appSource = await readFile(appPath, 'utf8');
   const dom = new JSDOM(html, {
     url: extensionUrl,
     runScripts: 'outside-only',
@@ -137,7 +134,11 @@ async function loadDashboard({ tabs: initialTabs, deferred = [] }) {
 
   dom.window.chrome = chrome;
   dom.window.console = console;
-  dom.window.eval(scopeSource + '\n' + appSource);
+  const scripts = [...dom.window.document.querySelectorAll('script[src]')]
+    .map(script => script.getAttribute('src'))
+    .filter(src => src !== 'config.local.js');
+  const sources = await Promise.all(scripts.map(src => readFile(new URL(src, indexPath), 'utf8')));
+  dom.window.eval(sources.join('\n'));
   await flushAsyncWork();
 
   return {
@@ -156,6 +157,38 @@ describe('cleanup and dashboard consistency', () => {
   const url = 'https://work.test/article';
   const first = tab({ id: 1, url, title: 'First' });
   const second = tab({ id: 2, url, title: 'Second', windowId: 2 });
+
+  test.each([1, 11])('explains %i extra copies on hover and focus without closing anything', async extras => {
+    const tabs = Array.from({ length: extras + 1 }, (_, i) => ({ ...first, id: i + 1 }));
+    const { chrome, document } = await loadDashboard({ tabs });
+    const button = document.querySelector('[data-action="dedup-keep-one"]');
+    const tip = document.getElementById(button.getAttribute('aria-describedby'));
+    const action = `Close ${extras} duplicate tab${extras === 1 ? '' : 's'}`;
+    expect(button.hasAttribute('title')).toBe(false);
+    expect(button.getAttribute('aria-label')).toBe(`${action} in Work Test`);
+    expect(tip.hidden).toBe(true);
+
+    fireEvent.pointerOver(button.querySelector('svg'));
+    expect(within(document.body).getByRole('tooltip')).toBe(tip);
+    expect(tip.querySelector('strong').textContent).toBe(action);
+    expect(tip.textContent).toContain('Keep one copy per URL in this group.');
+    fireEvent.pointerOut(button, { relatedTarget: tip });
+    expect(tip.hidden).toBe(false);
+    fireEvent.pointerOut(tip, { relatedTarget: document.body });
+    expect(tip.hidden).toBe(true);
+
+    button.focus();
+    expect(tip.hidden).toBe(false);
+    fireEvent.keyDown(button, { key: 'Escape' });
+    expect(tip.hidden).toBe(true);
+    expect(document.activeElement).toBe(button);
+    button.blur();
+    button.focus();
+    expect(tip.hidden).toBe(false);
+    button.blur();
+    expect(tip.hidden).toBe(true);
+    expect(chrome.tabs.remove).not.toHaveBeenCalled();
+  });
 
   test.each([
     ['the kept copy closed', [second]],
@@ -383,6 +416,220 @@ describe('cleanup and dashboard consistency', () => {
   });
 });
 
+describe('incremental dashboard rendering', () => {
+  const notes = tab({ id: 1, title: 'Project notes', url: 'https://work.test/notes', index: 0 });
+  const plan = tab({ id: 2, title: 'Project plan', url: 'https://plan.test/doc', index: 1 });
+  const copy = tab({ ...notes, id: 3, index: 2 });
+
+  function search(document, value) {
+    const input = document.getElementById('tabSearch');
+    input.focus();
+    fireEvent.input(input, { target: { value } });
+  }
+
+  test('typing only updates changed results and clearing restores the original grid', async () => {
+    const { document } = await loadDashboard({ tabs: [notes, plan] });
+    const gridRow = document.querySelector('[data-tab-id="2"]');
+    search(document, 'pro');
+    const result = document.querySelector('[data-tab-id="2"]');
+    fireEvent.keyDown(document.activeElement, { key: 'ArrowDown' });
+    search(document, 'proj');
+    expect(document.querySelector('[data-tab-id="2"]')).toBe(result);
+    expect(document.querySelector('.is-search-current').dataset.tabId).toBe('1');
+    search(document, 'plan');
+    expect(document.querySelectorAll('.page-chip')).toHaveLength(1);
+    expect(document.querySelector('.is-search-current')).toBe(result);
+    search(document, 'no such match');
+    expect(document.querySelector('.page-chip')).toBeNull();
+    search(document, '');
+    expect(document.querySelector('[data-tab-id="2"]')).toBe(gridRow);
+  });
+
+  test('closing a search result updates copy counts and preserves unrelated results and cards', async () => {
+    const { document, chrome } = await loadDashboard({ tabs: [notes, plan, copy] });
+    const untouched = document.querySelector('[data-tab-id="2"]');
+    search(document, 'project');
+    const result = document.querySelector('[data-tab-id="2"]');
+    fireEvent.click(document.querySelector('[data-tab-id="3"] .chip-close'));
+    await flushAsyncWork();
+    expect(chrome.tabs.remove).toHaveBeenCalledExactlyOnceWith(3);
+    expect(document.querySelector('[data-tab-id="2"]')).toBe(result);
+    expect(document.querySelector('[data-tab-id="1"] .chip-domain').textContent).not.toContain('Window');
+    search(document, '');
+    expect(document.querySelector('[data-tab-id="2"]')).toBe(untouched);
+    expect(document.querySelector('.chip-dupe-badge')).toBeNull();
+    expect(document.getElementById('statTabs').textContent).toBe('2');
+  });
+
+  test('a refreshed snapshot invalidates cached titles, search text and sleep eligibility', async () => {
+    const { document, setTabs } = await loadDashboard({ tabs: [notes, plan] });
+    search(document, 'project');
+    setTabs([notes, { ...plan, pinned: true, title: 'Revised roadmap' }]);
+    fireEvent.click(document.querySelector('[data-tab-id="1"] .chip-close'));
+    await flushAsyncWork();
+    expect(document.querySelector('.tab-search-empty')).toBeTruthy();
+    search(document, 'roadmap');
+    expect(document.querySelector('.chip-text').textContent).toBe('Revised roadmap');
+    search(document, '');
+    expect(document.querySelector('.chip-text').textContent).toBe('Revised roadmap');
+    expect(document.querySelector('[data-action="free-memory-domain"]')).toBeNull();
+  });
+
+  test('rechecks visible window positions after a close shifts expanded copies', async () => {
+    const { document, setTabs } = await loadDashboard({ tabs: [notes, plan, copy] });
+    fireEvent.click(document.querySelector('.chip-dupe-badge'));
+    expect(document.querySelector('[data-tab-id="3"] .chip-domain').textContent).toContain('Tab 3');
+    setTabs([notes, plan, { ...copy, index: 1 }]);
+    fireEvent.click(document.querySelector('[data-tab-id="2"] .chip-close'));
+    await flushAsyncWork();
+    expect(document.querySelector('[data-tab-id="3"] .chip-domain').textContent).toContain('Tab 2');
+  });
+
+  test('closing one of many tabs only parses the changed domain card', async () => {
+    const tabs = Array.from({ length: 240 }, (_, id) => tab({
+      id, url: `https://team${Math.floor(id / 10)}.test/doc/${id}`,
+    }));
+    const { document } = await loadDashboard({ tabs });
+    const html = vi.spyOn(document.defaultView.Element.prototype, 'innerHTML', 'set');
+    fireEvent.click(document.querySelector('[data-tab-id="1"] .chip-close'));
+    await flushAsyncWork();
+    const rendered = html.mock.calls.filter(([markup]) => markup.includes('mission-card domain-card'));
+    expect(rendered).toHaveLength(1);
+    expect(document.querySelectorAll('.domain-card')).toHaveLength(24);
+    expect(document.querySelectorAll('.domain-card .page-chip[data-tab-id]')).toHaveLength(239);
+  });
+});
+
+describe('keyboard search navigation', () => {
+  const url = 'https://work.test/notes';
+  const tabs = [
+    tab({ id: 1, url, title: 'Notes', index: 1 }),
+    tab({ id: 2, url, title: 'Notes', index: 4, windowId: 9, discarded: true }),
+    tab({ id: 3, url: 'https://plan.test/', title: 'Other notes' }),
+  ];
+  function searchFor(document, value = 'notes') {
+    const search = document.getElementById('tabSearch');
+    fireEvent.keyDown(document, { key: 'k', metaKey: true });
+    fireEvent.input(search, { target: { value } });
+    return search;
+  }
+
+  test('selects the first result and reaches the exact same-URL copy without moving focus out of search', async () => {
+    const { chrome, document } = await loadDashboard({ tabs });
+    const search = searchFor(document);
+    const current = () => document.querySelector('.is-search-current').dataset.tabId;
+    expect(current()).toBe('1');
+    fireEvent.keyDown(search, { key: 'ArrowUp' });
+    expect(current()).toBe('3');
+    fireEvent.keyDown(search, { key: 'ArrowDown' });
+    expect(current()).toBe('1');
+    fireEvent.keyDown(search, { key: 'ArrowDown' });
+    expect(current()).toBe('2');
+    expect(document.activeElement).toBe(search);
+    expect(document.getElementById(search.getAttribute('aria-activedescendant')))
+      .toBe(document.querySelector('[data-tab-id="2"] .chip-target'));
+    fireEvent.keyDown(search, { key: 'Enter' });
+    await flushAsyncWork();
+    expect(chrome.tabs.update).toHaveBeenCalledExactlyOnceWith(2, { active: true });
+    expect(chrome.windows.update).toHaveBeenCalledExactlyOnceWith(9, { focused: true });
+  });
+
+  test('Enter uses the current filter and a changed query starts from its own first result', async () => {
+    const { chrome, document } = await loadDashboard({ tabs });
+    const search = searchFor(document);
+    fireEvent.click(document.querySelector('[data-filter="sleeping"]'));
+    fireEvent.keyDown(search, { key: 'Enter' });
+    await flushAsyncWork();
+    expect(chrome.tabs.update).toHaveBeenCalledExactlyOnceWith(2, { active: true });
+    fireEvent.click(document.querySelector('[data-filter="open"]'));
+    fireEvent.keyDown(search, { key: 'ArrowDown' });
+    fireEvent.input(search, { target: { value: 'work.test' } });
+    expect(document.querySelector('.is-search-current').dataset.tabId).toBe('1');
+    fireEvent.keyDown(search, { key: 'Escape' });
+    expect(search.value).toBe('');
+    expect(search.hasAttribute('aria-activedescendant')).toBe(false);
+    expect(document.querySelector('.is-search-current')).toBeNull();
+  });
+
+  test('ignores composition, modified keys, repeated Enter, empty matches and controls outside search', async () => {
+    const { chrome, document } = await loadDashboard({ tabs });
+    const search = searchFor(document);
+    fireEvent.keyDown(search, { key: 'ArrowDown', isComposing: true });
+    fireEvent.keyDown(search, { key: 'ArrowDown', shiftKey: true });
+    fireEvent.keyDown(search, { key: 'Enter', isComposing: true });
+    fireEvent.keyDown(search, { key: 'Enter', repeat: true });
+    fireEvent.keyDown(search, { key: 'Enter', altKey: true });
+    fireEvent.keyDown(search, { key: 'Escape', isComposing: true });
+    expect(document.querySelector('.is-search-current').dataset.tabId).toBe('1');
+    const close = document.querySelector('.chip-close');
+    close.focus();
+    fireEvent.keyDown(close, { key: 'Enter' });
+    expect(search.hasAttribute('aria-activedescendant')).toBe(false);
+    search.focus();
+    fireEvent.input(search, { target: { value: 'no matches' } });
+    fireEvent.keyDown(search, { key: 'ArrowDown' });
+    fireEvent.keyDown(search, { key: 'Enter' });
+    expect(document.querySelector('.is-search-current')).toBeNull();
+    await flushAsyncWork();
+    expect(chrome.tabs.update).not.toHaveBeenCalled();
+  });
+
+  test('moves selection with the pointer and reveals the default result on refocus only when it is covered', async () => {
+    const { document } = await loadDashboard({ tabs });
+    const search = searchFor(document);
+    const first = document.querySelector('[data-tab-id="1"]');
+    const second = document.querySelector('[data-tab-id="2"]');
+    const move = new document.defaultView.Event('pointermove', { bubbles: true });
+    Object.defineProperty(move, 'movementY', { value: 4 });
+    fireEvent(second.querySelector('.chip-text'), move);
+    expect(document.querySelector('.is-search-current')).toBe(second);
+    fireEvent.keyDown(search, { key: 'ArrowUp' });
+    expect(document.querySelector('.is-search-current')).toBe(first);
+    const reveal = first.scrollIntoView = vi.fn();
+    vi.spyOn(document.querySelector('header'), 'getBoundingClientRect').mockReturnValue({ bottom: 100 });
+    vi.spyOn(first, 'getBoundingClientRect')
+      .mockReturnValueOnce({ top: 150, bottom: 190 })
+      .mockReturnValueOnce({ top: 80, bottom: 120 });
+    search.blur();
+    search.focus();
+    expect(reveal).not.toHaveBeenCalled();
+    search.blur();
+    search.focus();
+    expect(reveal).toHaveBeenCalledExactlyOnceWith({ block: 'nearest' });
+  });
+
+  test('keeps the selected ID through a layout change and refuses a stale result', async () => {
+    const { chrome, document, setTabs } = await loadDashboard({ tabs });
+    const search = searchFor(document);
+    fireEvent.keyDown(search, { key: 'ArrowDown' });
+    document.documentElement.style.setProperty('--columns', '2');
+    fireEvent(document.defaultView, new document.defaultView.Event('resize'));
+    expect(document.querySelector('.is-search-current').dataset.tabId).toBe('2');
+    setTabs([tabs[0], { ...tabs[1], url: 'https://other.test/moved', title: 'Moved' }]);
+    fireEvent.keyDown(search, { key: 'Enter' });
+    await flushAsyncWork();
+    expect(chrome.tabs.update).not.toHaveBeenCalled();
+    expect(document.querySelector('.is-search-current').dataset.tabId).toBe('1');
+  });
+
+  test('opens the selected Saved link, ignoring hidden open rows and archived items', async () => {
+    const saved = { id: 'a', title: 'Saved notes', url, savedAt: reviewNow.toISOString() };
+    const { chrome, document } = await loadDashboard({ tabs, deferred: [
+      saved, { ...saved, id: 'b', url: url + '/2' }, { ...saved, id: 'c', completed: true },
+    ] });
+    const search = searchFor(document);
+    fireEvent.click(document.querySelector('[data-filter="saved"]'));
+    await flushAsyncWork();
+    expect(search.getAttribute('aria-controls')).toBe('deferredList');
+    const open = vi.spyOn(document.querySelector('[data-deferred-id="b"] .deferred-title'), 'click').mockImplementation(() => {});
+    fireEvent.keyDown(search, { key: 'ArrowDown' });
+    fireEvent.keyDown(search, { key: 'Enter' });
+    expect(open).toHaveBeenCalledOnce();
+    expect(chrome.tabs.update).not.toHaveBeenCalled();
+    expect(document.querySelectorAll('.is-search-current')).toHaveLength(1);
+  });
+});
+
 describe('dashboard filters and layout', () => {
   const url = 'https://work.test/notes';
   const copies = [
@@ -521,6 +768,79 @@ describe('dashboard filters and layout', () => {
     vi.advanceTimersByTime(1000);
     expect(document.getElementById('greeting').textContent).toBe('Good morning');
     expect(document.getElementById('dateDisplay').textContent).toBe('Sunday, December 13, 2026');
+  });
+});
+
+describe('inline duplicate tabs', () => {
+  const url = 'https://work.test/notes?x=1&y=2';
+  const copies = [
+    tab({ id: 11, title: 'Notes', url, windowId: 5, index: 3 }),
+    tab({ id: 12, title: 'Notes', url, windowId: 8, index: 0 }),
+    tab({ id: 13, title: 'Notes', url, windowId: 8, index: 1 }),
+  ];
+  const badge = document => document.querySelector('button.chip-dupe-badge');
+  const inlineIds = document => [...document.querySelectorAll('.page-chip[data-inline-copy]')].map(el => el.dataset.tabId);
+
+  test('expands the existing row into exact copies and collapses without activating any tab', async () => {
+    const { chrome, document } = await loadDashboard({ tabs: copies });
+    expect(badge(document).getAttribute('aria-expanded')).toBe('false');
+    expect(badge(document).parentElement.closest('button')).toBeNull();
+    fireEvent.click(badge(document));
+    expect(inlineIds(document)).toEqual(['11', '12', '13']);
+    expect(document.querySelectorAll('.page-chip[data-tab-id]')).toHaveLength(3);
+    expect(document.querySelectorAll('.chip-dupe-badge')).toHaveLength(1);
+    expect(badge(document).getAttribute('aria-expanded')).toBe('true');
+    expect(document.activeElement).toBe(badge(document));
+    expect([...document.querySelectorAll('.chip-domain')].map(el => el.textContent))
+      .toEqual(['Window 1 · Tab 4', 'Window 2 · Tab 1', 'Window 2 · Tab 2']);
+    fireEvent.click(badge(document));
+    await flushAsyncWork();
+    expect(inlineIds(document)).toEqual([]);
+    expect(document.querySelectorAll('.page-chip[data-tab-id]')).toHaveLength(1);
+    expect(chrome.tabs.update).not.toHaveBeenCalled();
+    expect(chrome.tabs.remove).not.toHaveBeenCalled();
+  });
+
+  test('focuses, closes and saves only the requested copy, retaining expansion until one remains', async () => {
+    const { chrome, document, storage } = await loadDashboard({ tabs: copies });
+    fireEvent.click(badge(document));
+    fireEvent.click(document.querySelector('[data-tab-id="13"] .chip-target'));
+    await flushAsyncWork();
+    expect(chrome.tabs.update).toHaveBeenCalledExactlyOnceWith(13, { active: true });
+    expect(chrome.windows.update).toHaveBeenCalledWith(8, { focused: true });
+    fireEvent.click(document.querySelector('[data-tab-id="11"] .chip-close'));
+    await flushAsyncWork();
+    expect(chrome.tabs.remove).toHaveBeenCalledExactlyOnceWith(11);
+    expect(inlineIds(document)).toEqual(['12', '13']);
+    expect(badge(document).textContent).toBe('(2x)');
+    fireEvent.click(document.querySelector('[data-tab-id="13"] .chip-save'));
+    await flushAsyncWork();
+    expect(chrome.tabs.remove.mock.calls).toEqual([[11], [13]]);
+    expect(storage.deferred).toMatchObject([{ url, title: 'Notes' }]);
+    expect(inlineIds(document)).toEqual([]);
+    expect(badge(document)).toBeNull();
+    expect(document.querySelector('.page-chip[data-tab-id]').dataset.tabId).toBe('12');
+  });
+
+  test('a duplicate URL occupies one overflow slot and stays expanded across searches and filters', async () => {
+    const others = Array.from({ length: 6 }, (_, i) => tab({ id: i + 1, url: 'https://work.test/' + i }));
+    const { document } = await loadDashboard({ tabs: [...others, ...copies] });
+    fireEvent.click(document.querySelector('[data-action="expand-chips"]'));
+    fireEvent.click(badge(document));
+    expect(inlineIds(document)).toEqual(['11', '12', '13']);
+    fireEvent.click(document.querySelector('[data-action="collapse-chips"]'));
+    expect(document.querySelector('[data-action="expand-chips"]').textContent).toContain('Show 1 more');
+    fireEvent.click(document.querySelector('[data-action="expand-chips"]'));
+    fireEvent.input(document.getElementById('tabSearch'), { target: { value: 'Notes' } });
+    expect(document.querySelectorAll('.search-results-card .page-chip')).toHaveLength(3);
+    expect(badge(document)).toBeNull();
+    fireEvent.click(document.querySelector('[data-action="clear-tab-search"]'));
+    fireEvent.click(document.querySelector('[data-filter="duplicates"]'));
+    expect(document.querySelectorAll('.page-chip[data-tab-id]')).toHaveLength(3);
+    expect(badge(document)).toBeNull();
+    fireEvent.click(document.querySelector('[data-filter="open"]'));
+    expect(inlineIds(document)).toEqual(['11', '12', '13']);
+    expect(document.querySelector('.domain-card').hasAttribute('data-expanded')).toBe(true);
   });
 });
 
@@ -963,6 +1283,145 @@ describe('Now playing', () => {
     await flushAsyncWork();
     const strip = document.getElementById('playingTabs');
     expect(within(strip).getAllByRole('button').map(button => button.dataset.tabId)).toEqual(['20']);
+  });
+});
+
+describe('dashboard close and Undo', () => {
+  const a = tab({ id: 1, index: 1, windowId: 5, url: 'https://work.test/a', title: 'First' });
+  const b = tab({ id: 2, index: 2, windowId: 5, url: 'https://work.test/b', title: 'Second' });
+  const extraA = { ...a, id: 3, index: 4 };
+  const extraB = { ...b, id: 4, index: 3 };
+  const clickAction = async (document, name) => {
+    fireEvent.click(document.querySelector(`[data-action="${name}"]`));
+    await flushAsyncWork();
+  };
+  const middleClick = target => fireEvent(target, new target.ownerDocument.defaultView.MouseEvent('auxclick', {
+    bubbles: true, cancelable: true, button: 1,
+  }));
+
+  test('middle click closes one precise copy, skips other buttons, and allows one background restore', async () => {
+    const { document, chrome } = await loadDashboard({ tabs: [a, extraA] });
+    for (const selector of ['.chip-dupe-badge', '.chip-close', '.chip-save']) {
+      middleClick(document.querySelector(selector));
+    }
+    await flushAsyncWork();
+    expect(chrome.tabs.remove).not.toHaveBeenCalled();
+    await clickAction(document, 'toggle-copies');
+    const target = document.querySelector('[data-tab-id="3"] .chip-text');
+    expect(fireEvent.mouseDown(target, { button: 1 })).toBe(false);
+    expect(middleClick(target)).toBe(false);
+    middleClick(target);
+    await flushAsyncWork();
+    expect(chrome.tabs.remove).toHaveBeenCalledExactlyOnceWith(3);
+    expect(chrome.tabs.update).not.toHaveBeenCalled();
+    expect(document.getElementById('statTabs').textContent).toBe('1');
+    const undo = document.getElementById('reviewUndoButton');
+    fireEvent.click(undo);
+    fireEvent.click(undo);
+    await flushAsyncWork();
+    expect(chrome.tabs.create).toHaveBeenCalledExactlyOnceWith({ url: a.url, index: 4, windowId: 5, active: false });
+    expect(document.getElementById('statTabs').textContent).toBe('2');
+  });
+
+  test('middle click does nothing to a navigated search result or another copy', async () => {
+    const { chrome, document, setTabs } = await loadDashboard({ tabs: [a, extraA] });
+    fireEvent.input(document.getElementById('tabSearch'), { target: { value: 'First' } });
+    setTabs([a, { ...extraA, pendingUrl: b.url }]);
+    middleClick(document.querySelector('[data-tab-id="3"] .chip-target'));
+    await flushAsyncWork();
+    expect(chrome.tabs.remove).not.toHaveBeenCalled();
+    expect(document.getElementById('reviewUndoToast').hidden).toBe(true);
+  });
+
+  test('ordinary close replaces the last Undo and restores the live position and pin state', async () => {
+    vi.useFakeTimers();
+    const { chrome, document, setTabs } = await loadDashboard({ tabs: [a, b] });
+    await clickAction(document, 'close-single-tab');
+    vi.advanceTimersByTime(9500);
+    setTabs([{ ...b, index: 0, pinned: true }]);
+    await clickAction(document, 'close-single-tab');
+    vi.advanceTimersByTime(600);
+    await clickAction(document, 'undo-close');
+    expect(chrome.tabs.create).toHaveBeenCalledExactlyOnceWith({ url: b.url, windowId: 5, index: 0, active: false, pinned: true });
+    await clickAction(document, 'close-single-tab');
+    vi.advanceTimersByTime(10000);
+    expect(document.getElementById('reviewUndoToast').hidden).toBe(true);
+    await clickAction(document, 'undo-close');
+    expect(chrome.tabs.create).toHaveBeenCalledTimes(1);
+  });
+
+  test('never falls back to a regular window for a private URL', async () => {
+    const { document, chrome } = await loadDashboard({ tabs: [{ ...a, incognito: true }] });
+    await clickAction(document, 'close-single-tab');
+    chrome.windows.get.mockRejectedValueOnce(new Error('Window gone'));
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    await clickAction(document, 'undo-close');
+    expect(chrome.tabs.create).not.toHaveBeenCalled();
+    expect(document.getElementById('reviewUndoText').textContent).toContain('Retry');
+  });
+
+  test('Undo of a saved search result removes only the record created by that action', async () => {
+    const { document, storage } = await loadDashboard({ tabs: [a] });
+    fireEvent.input(document.getElementById('tabSearch'), { target: { value: 'work' } });
+    await clickAction(document, 'defer-single-tab');
+    expect(storage.deferred).toHaveLength(1);
+    await clickAction(document, 'undo-close');
+    expect(storage.deferred).toEqual([]);
+    expect(document.querySelector('[data-filter="saved"] .num').textContent).toBe('0');
+    expect(document.querySelectorAll('.search-results-card .page-chip')).toHaveLength(1);
+  });
+
+  test('Undo leaves a record requested by another dashboard intact', async () => {
+    const first = await loadDashboard({ tabs: [a] });
+    await clickAction(first.document, 'defer-single-tab');
+    const second = await loadDashboard({ tabs: [extraA], deferred: first.storage.deferred });
+    await clickAction(second.document, 'defer-single-tab');
+    first.storage.deferred = structuredClone(second.storage.deferred);
+    await clickAction(first.document, 'undo-close');
+    expect(first.storage.deferred).toMatchObject([{ url: a.url }]);
+  });
+
+  test('batch Undo preserves order and retries only the entries that failed to reopen', async () => {
+    const { document, chrome } = await loadDashboard({ tabs: [a, b, extraB, extraA] });
+    await clickAction(document, 'dedup-keep-one');
+    expect(chrome.tabs.remove).toHaveBeenCalledExactlyOnceWith([3, 4]);
+    expect(document.getElementById('reviewUndoText').textContent).toContain('2 duplicates');
+    chrome.tabs.create.mockRejectedValueOnce(new Error('Try later'));
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    await clickAction(document, 'undo-close');
+    expect(document.getElementById('statTabs').textContent).toBe('3');
+    expect(document.getElementById('reviewUndoToast').hidden).toBe(false);
+    await clickAction(document, 'undo-close');
+    expect(chrome.tabs.create.mock.calls).toEqual([
+      [{ url: b.url, windowId: 5, index: 3, active: false }],
+      [{ url: a.url, windowId: 5, index: 3, active: false }],
+      [{ url: b.url, windowId: 5, index: 3, active: false }],
+    ]);
+    expect(document.getElementById('statTabs').textContent).toBe('4');
+    expect(document.getElementById('reviewUndoToast').hidden).toBe(true);
+  });
+
+  test('a failed duplicate cleanup never creates an Undo or opens new tabs', async () => {
+    const { document, chrome } = await loadDashboard({ tabs: [a, extraA] });
+    chrome.tabs.remove.mockRejectedValueOnce(new Error('Could not close'));
+    await clickAction(document, 'dedup-keep-one');
+    expect(document.getElementById('reviewUndoToast').hidden).toBe(true);
+    await clickAction(document, 'undo-close');
+    expect(chrome.tabs.create).not.toHaveBeenCalled();
+  });
+
+  test('Undo works inside duplicate review and returns to the dashboard on exit', async () => {
+    const { document, chrome } = await loadDashboard({ tabs: [a, b, extraB, extraA] });
+    fireEvent.click(document.querySelector('[data-filter="duplicates"]'));
+    await clickAction(document, 'dedup-all-keep-one');
+    await clickAction(document, 'close-duplicate-tab');
+    const dialog = document.querySelector('[role="dialog"]');
+    expect(within(dialog).getByRole('button', { name: 'Undo' })).toBeTruthy();
+    await clickAction(document, 'undo-close');
+    expect(chrome.tabs.create).toHaveBeenCalledExactlyOnceWith({ url: a.url, windowId: 5, index: 4, active: false });
+    expect(dialog.querySelectorAll('.duplicate-review-tab')).toHaveLength(4);
+    await clickAction(document, 'close-duplicate-review');
+    expect(document.querySelector('body > #reviewUndoToast')).toBeTruthy();
   });
 });
 

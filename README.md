@@ -25,12 +25,13 @@ The agent will walk you through it. Takes about 1 minute.
 ## Features
 
 - **See all your tabs at a glance** on a clean grid, grouped by domain
-- **Find a tab** with `⌘K` / `Ctrl+K`. Search by title or URL within All tabs, Duplicates, Sleeping, or Saved. Press `Esc` to clear the search.
+- **Find a tab** with `⌘K` / `Ctrl+K`. Type part of a title or URL, use `↑` / `↓` to choose a result, then press `Enter` to switch to that tab or open a saved link. Press `Esc` to clear the search.
 - **Homepages group** pulls Gmail inbox, X home, YouTube, LinkedIn, GitHub homepages into one card
 - **Free memory without closing work** by sleeping eligible inactive tabs
 - **Check system memory** in the header. Refresh the snapshot to see used, available, and total memory across your device.
-- **Close individual tabs with style** with swoosh sound + confetti burst
-- **Review duplicates** by window and tab position, or clean up a whole group in one click
+- **Close a tab** with the × button or a middle click on its title.
+- **Undo the last close** within 10 seconds, including Save & close or one batch of duplicates. Undo reopens the URLs in the background. Unsaved form edits and page state may be lost.
+- **Review duplicates** by clicking the `(2x)` badge to see each copy's window and tab position. Select a copy to jump to it, or clean up a whole group in one click.
 - **Tab status indicators** show active/background/sleeping states with compact hoverable bars
 - **Click any tab to jump to it** across windows, no new tab opened
 - **Save for later** moves a tab to Saved and closes it. Check it off to move it to the searchable archive.
