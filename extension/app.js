@@ -29,11 +29,14 @@ function initializeMast() {
   }
   updateGreetingAndDate();
   document.addEventListener('visibilitychange', () => {
-    if (!document.hidden) updateGreetingAndDate();
+    if (document.hidden) return;
+    updateGreetingAndDate();
+    void renderSystemMemoryPanel({ silent: true });
   });
 }
 
-function renderPlayingTabs(tabs) {
+function renderPlayingTabs() {
+  const tabs = openTabs.filter(tab => tab.audible && !tab.mutedInfo?.muted);
   const list = document.getElementById('playingTabList');
   const existing = new Map(Array.from(list.children, button => [Number(button.dataset.tabId), button]));
   const windowIds = [...new Set(tabs.map(tab => tab.windowId))];
@@ -64,40 +67,78 @@ function renderPlayingTabs(tabs) {
   document.getElementById('playingTabs').hidden = tabs.length === 0;
 }
 
-function watchPlayingTabs() {
-  const api = globalThis.chrome?.tabs;
-  if (!api) return;
-
+// Keep one read in flight and coalesce bursts (including window moves) into
+// a single snapshot. Never paint an answer superseded by a later event.
+function watchTabChanges() {
+  const api = chrome.tabs;
+  const fields = ['url', 'pendingUrl', 'title', 'status', 'discarded', 'frozen',
+    'audible', 'mutedInfo', 'pinned', 'autoDiscardable'];
   let revision = 0;
+  let timer = null;
   let pending = false;
-  async function refresh() {
+
+  function schedule(delay = 80, retry = false) {
+    if (document.hidden || pending || timer !== null) return;
+    timer = setTimeout(() => refresh(retry), delay);
+  }
+
+  function invalidate() {
     revision++;
-    if (pending || document.hidden) return;
+    schedule();
+  }
+
+  async function refresh(retry) {
+    timer = null;
+    if (document.hidden) return;
     pending = true;
+    const requested = revision;
+    const current = () => !document.hidden && requested === revision;
+    let applied;
     try {
-      // Coalesce events that arrive during a query and discard the stale snapshot.
-      while (!document.hidden) {
-        const requested = revision;
-        const tabs = await api.query({ audible: true, muted: false }).catch(() => []);
-        if (requested !== revision) continue;
-        renderPlayingTabs(tabs);
-        break;
-      }
+      applied = await fetchOpenTabs({ current });
+      if (!current() || applied === null) return;
+      renderTabChanges();
     } finally {
       pending = false;
+      if (revision !== requested) schedule();
+      else if (applied === null && !retry) schedule(400, true);
     }
   }
 
-  api.onUpdated.addListener((_id, change, tab) => {
-    refreshReopenedTab(_id, change);
-    if ('audible' in change || 'mutedInfo' in change || (tab.audible && ('title' in change || 'url' in change))) refresh();
+  api.onUpdated.addListener((_id, change) => {
+    if (fields.some(field => field in change)) invalidate();
   });
-  // Positions disambiguate matching titles, including after a tab moves between windows.
-  for (const event of [api.onCreated, api.onRemoved, api.onReplaced, api.onMoved, api.onAttached]) {
-    event.addListener(refresh);
+  for (const event of [api.onCreated, api.onRemoved, api.onReplaced, api.onMoved,
+    api.onAttached, api.onDetached, api.onActivated]) {
+    event.addListener(invalidate);
   }
-  document.addEventListener('visibilitychange', refresh);
-  refresh();
+  document.addEventListener('visibilitychange', () => {
+    revision++;
+    clearTimeout(timer);
+    timer = null;
+    if (!document.hidden) schedule(0);
+  });
+}
+
+function renderTabChanges() {
+  const scrollTop = window.scrollY;
+  const focused = document.activeElement;
+  const row = focused.closest('.page-chip[data-tab-id]');
+  renderPlayingTabs();
+  checkTabOutDupes();
+  renderOpenTabsView({ syncing: true });
+  syncDuplicateReview();
+  syncTabPreview();
+
+  // A changed card can replace a focused button. Only restore the same target.
+  if (row && !focused.isConnected) {
+    const replacement = document.querySelector(`.page-chip[data-tab-id="${row.dataset.tabId}"]`);
+    if (replacement?.dataset.tabUrl === row.dataset.tabUrl) {
+      const selector = focused.matches('.chip-target') ? '.chip-target' : `[data-action="${focused.dataset.action}"]`;
+      replacement.querySelector(selector)?.focus({ preventScroll: true });
+    }
+  }
+  if (scrollTop !== window.scrollY) window.scrollTo(0, scrollTop);
 }
 
 /**
@@ -122,7 +163,7 @@ function checkTabOutDupes() {
 
 let parkedGrid = null;
 
-function renderOpenTabsView() {
+function renderOpenTabsView({ syncing = false } = {}) {
   const views = getTabViews();
   const query = getTabSearchQuery();
   const saved = activeFilter === 'saved';
@@ -131,10 +172,11 @@ function renderOpenTabsView() {
   document.getElementById('openTabsSection').style.display = saved ? 'none' : 'block';
   document.getElementById('deferredColumn').hidden = !saved;
   renderOpenTabsSectionCount(views);
-  renderNeedsReviewMount({ hidden: filtered });
+  // Preserve the fixed review session and any in-progress edits in Saved.
+  if (!syncing) renderNeedsReviewMount({ hidden: filtered });
   if (saved) {
     parkedGrid = null;
-    renderSavedView();
+    if (!syncing) renderSavedView();
     return;
   }
 
@@ -168,29 +210,38 @@ function renderOpenTabsView() {
   syncSearchSelection();
 }
 
+let lastActionsHtml;
+
 function renderOpenTabsSectionCount(views = getTabViews()) {
   for (const button of document.querySelectorAll('[data-filter]')) {
     const filter = button.dataset.filter;
-    button.setAttribute('aria-pressed', String(filter === activeFilter));
-    button.querySelector('.num').textContent = views[filter].length;
+    const pressed = String(filter === activeFilter);
+    if (button.getAttribute('aria-pressed') !== pressed) button.setAttribute('aria-pressed', pressed);
+    const count = button.querySelector('.num');
+    const value = String(views[filter].length);
+    if (count.textContent !== value) count.textContent = value;
   }
   const actions = document.getElementById('openTabsSectionCount');
-  actions.replaceChildren();
-  if (getTabSearchQuery()) return;
+  let html = '';
 
-  if (activeFilter === 'open') {
+  if (!getTabSearchQuery() && activeFilter === 'open') {
     const sleep = renderFreeMemoryButton(views.open, 'free-memory-all', (count, noun) => `Sleep ${count} inactive ${noun}`);
     const count = domainGroups.length;
-    actions.innerHTML = `<span class="group-summary">${count} group${count === 1 ? '' : 's'}</span>${sleep}`;
-  } else if (activeFilter === 'duplicates' && views.extraCopies) {
+    html = `<span class="group-summary">${count} group${count === 1 ? '' : 's'}</span>${sleep}`;
+  } else if (!getTabSearchQuery() && activeFilter === 'duplicates' && views.extraCopies) {
     const count = views.extraCopies;
-    actions.innerHTML = `<button class="action-btn primary" data-action="dedup-all-keep-one">Review ${count} extra tab${count === 1 ? '' : 's'}</button>`;
+    html = `<button class="action-btn primary" data-action="dedup-all-keep-one" title="${count} extra tab${count === 1 ? '' : 's'} to review">Review duplicates</button>`;
+  }
+  if (lastActionsHtml !== html) {
+    actions.innerHTML = html;
+    lastActionsHtml = html;
   }
 }
 
 /** Fetch open tabs, group them by domain, and render the dashboard sections. */
 async function renderStaticDashboard() {
   await Promise.all([fetchOpenTabs(), loadReviewSnoozes()]);
+  renderPlayingTabs();
   renderOpenTabsView();
   checkTabOutDupes();
   await Promise.all([renderSystemMemoryPanel(), renderDeferredColumn()]);
@@ -271,5 +322,5 @@ document.addEventListener('click', async (e) => {
 
 initializeMast();
 initializeLayout();
-watchPlayingTabs();
+watchTabChanges();
 renderStaticDashboard();

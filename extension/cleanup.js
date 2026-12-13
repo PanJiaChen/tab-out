@@ -1,7 +1,7 @@
 'use strict';
 
 const {
-  closeDuplicateReview, setCloseUndo, renderCloseUndo, refreshReopenedTab, handleTabAction,
+  closeDuplicateReview, setCloseUndo, renderCloseUndo, syncDuplicateReview, handleTabAction,
   handleCleanupClick
 } = (() => {
   let closeUndo = null;
@@ -50,10 +50,11 @@ const {
     }
     await fetchOpenTabs();
     renderOpenTabsView();
-    if (!document.getElementById('duplicateReviewModal').hidden) renderDuplicateReview();
+    syncDuplicateReview();
   }
 
   const duplicateReviewKeepTabIds = new Map();
+  let lastReviewHtml;
 
   function setReviewBackgroundInert(inert) {
     document.querySelector('.container').inert = inert;
@@ -71,9 +72,14 @@ const {
     if (body) body.textContent = '';
     document.documentElement.classList.remove('duplicate-review-open');
     duplicateReviewKeepTabIds.clear();
+    lastReviewHtml = null;
     setReviewBackgroundInert(false);
     const trigger = document.querySelector('[data-action="dedup-all-keep-one"]');
     (trigger || document.querySelector('[data-filter="duplicates"]')).focus({ preventScroll: true });
+  }
+
+  function syncDuplicateReview() {
+    if (!document.getElementById('duplicateReviewModal').hidden) renderDuplicateReview();
   }
 
   function renderDuplicateReview() {
@@ -88,8 +94,10 @@ const {
     }
 
     const duplicateCount = groups.reduce((total, group) => total + group.tabs.length - 1, 0);
-    const focusedTab = document.activeElement?.dataset.tabId;
-    body.innerHTML = `
+    const focused = document.activeElement;
+    const focusedTab = focused.dataset.tabId;
+    const scrollTop = body.scrollTop;
+    const html = `
       <p class="duplicate-review-summary"><strong>${duplicateCount} extra tab${duplicateCount !== 1 ? 's' : ''} to review</strong><span>Choose one tab to keep in each group, then close the extras yourself.</span></p>
       <div class="duplicate-review-groups">
         ${groups.map(group => {
@@ -129,11 +137,17 @@ const {
             </section>`;
         }).join('')}
       </div>`;
+    if (!modal.hidden && html === lastReviewHtml) return;
+    lastReviewHtml = html;
+    body.innerHTML = html;
+    body.scrollTop = scrollTop;
+    if (!modal.hidden && !focusedTab && modal.contains(focused)) return;
     document.documentElement.classList.add('duplicate-review-open');
     modal.hidden = false;
     setReviewBackgroundInert(true);
-    const keep = focusedTab && body.querySelector(`[data-action="keep-duplicate-tab"][data-tab-id="${focusedTab}"]`);
-    (keep || modal.querySelector('.duplicate-review-close')).focus({ preventScroll: true });
+    const sameAction = focusedTab && body.querySelector(
+      `[data-action="${focused.dataset.action}"][data-tab-id="${focusedTab}"]`);
+    (sameAction || modal.querySelector('.duplicate-review-close')).focus({ preventScroll: true });
   }
 
   async function openDuplicateReview() {
@@ -197,26 +211,6 @@ const {
         lastAccessed: restored.lastAccessed || Date.now(), handled: false, error: '',
       });
     }
-    // Chrome may return an empty URL before the new page commits its navigation.
-    if (!restored.url || restored.status === 'loading') watchReopenedTab(restored.id);
-  }
-
-  const loadingReopens = new Set();
-  let reopenRefreshTimer;
-  function watchReopenedTab(id) {
-    loadingReopens.add(id);
-    setTimeout(() => loadingReopens.delete(id), 30_000);
-  }
-
-  function refreshReopenedTab(id, change) {
-    if (!loadingReopens.has(id) || !(change.url || change.title || change.status === 'complete')) return;
-    if (change.status === 'complete') loadingReopens.delete(id);
-    clearTimeout(reopenRefreshTimer);
-    reopenRefreshTimer = setTimeout(async () => {
-      await fetchOpenTabs();
-      renderOpenTabsView();
-      if (!document.getElementById('duplicateReviewModal').hidden) renderDuplicateReview();
-    }, 80);
   }
 
   async function undoClose() {
@@ -301,14 +295,6 @@ const {
     if (await fetchOpenTabs()) renderOpenTabsView();
   }
 
-  function getSleepToast(result, label) {
-    if (result.slept > 0) {
-      return `Put ${result.slept} ${label}${result.slept !== 1 ? 's' : ''} to sleep`;
-    }
-
-    return `No ${label}${label.endsWith('tab') ? 's' : ''} to sleep`;
-  }
-
   async function handleTabAction(action, chip) {
     const tabId = chip.dataset.tabId ? Number(chip.dataset.tabId) : NaN;
     if (closingTabIds.has(tabId)) return;
@@ -371,7 +357,7 @@ const {
       return;
     }
 
-    setCloseUndo([tab], saving ? 'Saved & closed' : 'Tab closed', { createdSavedId });
+    setCloseUndo([tab], saving ? 'Saved for later' : 'Tab closed', { createdSavedId });
     if (!saving) {
       const rect = chip.getBoundingClientRect();
       shootConfetti(rect.left + rect.width / 2, rect.top + rect.height / 2);
@@ -464,13 +450,29 @@ const {
       // Never expand the scope beyond the tabs counted by the clicked button.
       const candidates = getFreeMemoryCandidates(all ? getRealTabs() : group.tabs);
       const seen = new Map(candidates.map(tab => [tab.id, tab.url]));
-      const membershipChanged = await fetchOpenTabs();
+      const [membershipChanged, before] = await Promise.all([fetchOpenTabs(), getSystemMemoryInfo()]);
+      if (membershipChanged === null) {
+        showToast('Could not refresh tabs. Try again.');
+        return;
+      }
       const current = all ? getRealTabs() : domainGroups.find(g => g.domain === group.domain)?.tabs || [];
-      const result = sleepTabsOptimistically(current.filter(tab => seen.get(tab.id) === tab.url));
+      const { count, completed } = sleepTabsOptimistically(current.filter(tab => seen.get(tab.id) === tab.url));
       refreshSleepActionUi(membershipChanged);
-      refreshSystemMemoryAfterSleep();
-      const label = all ? 'inactive' : group.domain === '__landing-pages__' ? 'Homepages' : group.label || friendlyDomain(group.domain);
-      showToast(getSleepToast(result, `${label} tab`));
+      if (!count) {
+        showToast('No eligible tabs to put to sleep');
+        return;
+      }
+
+      const update = showToast(`Putting ${count} tab${count === 1 ? '' : 's'} to sleep…`);
+      const slept = await completed;
+      if (!slept) {
+        update('No tabs were put to sleep');
+        return;
+      }
+      const message = `${slept} tab${slept === 1 ? '' : 's'} put to sleep`;
+      update(message);
+      const change = await refreshSystemMemoryAfterSleep(before);
+      if (change) update(`${message} · ${change}`);
       return;
     }
 
@@ -486,7 +488,7 @@ const {
   }
 
   return {
-    closeDuplicateReview, setCloseUndo, renderCloseUndo, refreshReopenedTab, handleTabAction,
+    closeDuplicateReview, setCloseUndo, renderCloseUndo, syncDuplicateReview, handleTabAction,
     handleCleanupClick
   };
 })();

@@ -10,7 +10,7 @@ function renderFreeMemoryButton(tabs, action, label, attrs = '') {
   const noun = count === 1 ? 'tab' : 'tabs';
   const description = label(count, noun);
   return `
-    <button class="action-btn free-memory" data-action="${action}" ${attrs} aria-label="${description}" title="${description}">
+    <button class="action-btn free-memory" data-action="${action}" ${attrs} aria-label="${description}" title="Free up memory without closing tabs">
       ${ICONS.sleep}
       Sleep ${count}${action === 'free-memory-all' ? `<span class="visually-hidden"> inactive</span> ${noun}` : ''}
     </button>`;
@@ -80,16 +80,14 @@ function renderTabChip(tab, groupDomain, count = 1, { showDomain = false, filter
     showDomain && `<span class="chip-site">${escapeHtml(friendlyDomain(tab.host))}</span>`,
     copy && escapeHtml(tabLocation(tab)),
   ].filter(Boolean);
-  const tooltip = [tab.title !== tab.url && tab.title, tab.url];
-  if (copy) tooltip.push(tabLocation(tab));
   const safeUrl = escapeHtml(tab.url);
   const safeTitle = escapeHtml(label);
   const actionTitle = inlineCopy ? `${safeTitle} · ${tabLocation(tab)}` : safeTitle;
   const toggle = count > 1 && (!copy || copyIndex === 0);
   const toggleLabel = `${inlineCopy ? 'Hide' : 'Show'} ${count} copies`;
 
-  return `<div class="${classes}" data-action="focus-tab" data-tab-id="${escapeHtml(tab.id)}" data-tab-url="${safeUrl}"${inlineCopy ? ' data-inline-copy' : ''} title="${escapeHtml(tooltip.filter(Boolean).join('\n'))}">
-    <button class="chip-target" type="button">
+  return `<div class="${classes}" data-action="focus-tab" data-tab-id="${escapeHtml(tab.id)}" data-tab-url="${safeUrl}"${inlineCopy ? ' data-inline-copy' : ''}>
+    <button class="chip-target" type="button" data-preview-title="${escapeHtml(tab.title || '')}">
       <span class="chip-state-stack">
         ${faviconUrl ? `<img class="chip-favicon" src="${escapeHtml(faviconUrl)}" alt="">` : ICONS.tabs}
         ${renderTabStateBar(tab)}
@@ -104,7 +102,7 @@ function renderTabChip(tab, groupDomain, count = 1, { showDomain = false, filter
       <button class="chip-action chip-save" data-action="defer-single-tab" data-tab-url="${safeUrl}" title="Save for later and close" aria-label="Save and close ${actionTitle}">
         <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" stroke-width="2" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" d="M17.593 3.322c1.1.128 1.907 1.077 1.907 2.185V21L12 17.25 4.5 21V5.507c0-1.108.806-2.057 1.907-2.185a48.507 48.507 0 0 1 11.186 0Z" /></svg>
       </button>
-      <button class="chip-action chip-close" data-action="close-single-tab" data-tab-url="${safeUrl}" title="Close this tab" aria-label="Close ${actionTitle}">${ICONS.close}</button>
+      <button class="chip-action chip-close" data-action="close-single-tab" data-tab-url="${safeUrl}" title="Close tab" aria-label="Close ${actionTitle}">${ICONS.close}</button>
     </div>
   </div>`;
 }
@@ -124,6 +122,7 @@ function makeColumns(container) {
 }
 
 const cardSignatures = new WeakMap();
+const filteredSlots = new WeakMap();
 
 // Compare render inputs before generating or parsing any markup. Sleep flags can
 // change in place. Ignore index shifts unless the row displays a copy location.
@@ -144,12 +143,23 @@ function renderDomainCards(container, tabs) {
   const groups = filtered
     ? domainGroups.map(group => ({ ...group, tabs: group.tabs.filter(tab => included.has(tab)) }))
       .filter(group => group.tabs.length)
-    : [...domainGroups].sort((a, b) => cardSlots.get(a.domain) - cardSlots.get(b.domain));
+    : [...domainGroups];
 
   // Reuse unaffected cards. Only rebuild columns on a view or breakpoint change.
   const reuse = container.dataset.layout === activeFilter && container.children.length === columnCount();
   const columns = reuse ? [...container.children] : makeColumns(container);
   container.dataset.layout = activeFilter;
+  // Each filtered grid gets compact initial columns, then appends new matches.
+  // Removing a domain must not shuffle the surviving cards between columns.
+  let slots = cardSlots;
+  if (filtered) {
+    slots = filteredSlots.get(columns[0]) || new Map();
+    for (const { domain } of groups) {
+      if (!slots.has(domain)) slots.set(domain, slots.size);
+    }
+    filteredSlots.set(columns[0], slots);
+  }
+  groups.sort((a, b) => slots.get(a.domain) - slots.get(b.domain));
   const cards = new Map([...container.querySelectorAll('.domain-card')].map(card => [card.dataset.domainId, card]));
   const visibleKeys = new Set(groups.map(group => getDomainCardId(group.domain)));
   for (const [key, card] of cards) {
@@ -157,9 +167,9 @@ function renderDomainCards(container, tabs) {
   }
   const template = document.createElement('template');
   const previousCards = new Map();
-  groups.forEach((group, index) => {
+  groups.forEach(group => {
     const key = getDomainCardId(group.domain);
-    const slot = filtered ? index : cardSlots.get(group.domain);
+    const slot = slots.get(group.domain);
     const column = columns[slot % columns.length];
     let card = cards.get(key);
     const signature = cardSignature(group, filtered);
@@ -314,7 +324,7 @@ function renderDomainCard(group, expanded = false, filtered = false) {
     let dedup = '';
     if (dupeUrls.length) {
       const extras = tabs.length - rows.length;
-      const action = `Close ${extras} duplicate tab${extras === 1 ? '' : 's'}`;
+      const action = `Close ${extras} duplicate${extras === 1 ? '' : 's'}`;
       const tipId = `${stableId}-dedup-tip`;
       dedup = `<span class="dedup-control">
         <button class="action-btn deduplicate" data-action="dedup-keep-one" data-dupe-urls="${dupeUrls.map(encodeURIComponent).join(',')}" aria-label="${action} in ${label}" aria-describedby="${tipId}">
@@ -324,7 +334,7 @@ function renderDomainCard(group, expanded = false, filtered = false) {
         </button>
         <span class="dedup-tooltip" id="${tipId}" role="tooltip" hidden>
           <strong aria-hidden="true">${action}</strong>
-          Keep one copy per URL in this group.
+          and keep one copy of each page
         </span>
       </span>`;
     }

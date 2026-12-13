@@ -110,7 +110,7 @@ const {
     if (list.hidden) {
       list.replaceChildren();
       empty.textContent = savedTabs.error ? 'Could not load saved tabs.'
-        : query ? 'No saved tabs match your search.' : 'No saved tabs.';
+        : query ? 'No matching tabs' : 'No saved tabs.';
     } else {
       const columns = makeColumns(list);
       const groups = groupTabs(items.map((item, rank) => ({ ...item, rank, host: getTabHost(item.url) || 'other' })));
@@ -142,7 +142,7 @@ const {
     const query = document.getElementById('archiveSearch').value.trim();
     const items = query ? getTabSearchResults(query, savedTabs.archived) : savedTabs.archived;
     const list = document.getElementById('archiveList');
-    list.innerHTML = items.map(renderArchiveItem).join('') || '<div class="deferred-empty">No results</div>';
+    list.innerHTML = items.map(renderArchiveItem).join('') || '<div class="deferred-empty">No matching tabs</div>';
     highlightSearch(list, '.archive-item-title', query);
   }
 
@@ -162,7 +162,7 @@ const {
       <div class="deferred-item" data-deferred-id="${escapeHtml(item.id)}">
         <input type="checkbox" class="deferred-checkbox" aria-label="Archive ${escapeHtml(item.title || item.url)}" data-action="check-deferred" data-deferred-id="${escapeHtml(item.id)}">
         <div class="deferred-info">
-          <a href="${savedLinkUrl(item.url)}" target="_blank" rel="noopener" class="deferred-title" title="${escapeHtml(item.title || '')}">
+          <a href="${savedLinkUrl(item.url)}" target="_blank" rel="noopener" class="deferred-title">
             ${faviconUrl ? `<img src="${escapeHtml(faviconUrl)}" alt="" style="width:14px;height:14px;vertical-align:-2px;margin-right:4px">` : ''}${escapeHtml(item.title || item.url)}
           </a>
           <div class="deferred-meta">
@@ -185,7 +185,7 @@ const {
     const ago = item.completedAt ? timeAgo(item.completedAt) : timeAgo(item.savedAt);
     return `
       <div class="archive-item">
-        <a href="${savedLinkUrl(item.url)}" target="_blank" rel="noopener" class="archive-item-title" title="${escapeHtml(item.title || '')}">
+        <a href="${savedLinkUrl(item.url)}" target="_blank" rel="noopener" class="archive-item-title">
           ${escapeHtml(item.title || item.url)}
         </a>
         <span class="archive-item-date">${ago}</span>

@@ -322,16 +322,22 @@ function shootConfetti(x, y) {
   }
 }
 
-/**
- * showToast(message)
- *
- * Brief pop-up notification at the bottom of the screen.
- */
+let toastTimer;
+let toastRevision = 0;
+
+// Async actions can update their own message without replacing a newer toast.
 function showToast(message) {
+  const revision = ++toastRevision;
   const toast = document.getElementById('toast');
-  document.getElementById('toastText').textContent = message;
-  toast.classList.add('visible');
-  setTimeout(() => toast.classList.remove('visible'), 2500);
+  function update(text) {
+    if (revision !== toastRevision) return;
+    clearTimeout(toastTimer);
+    document.getElementById('toastText').textContent = text;
+    toast.classList.add('visible');
+    toastTimer = setTimeout(() => toast.classList.remove('visible'), 2500);
+  }
+  update(message);
+  return update;
 }
 
 function renderEmptyState() {
@@ -386,10 +392,11 @@ async function getSystemMemoryInfo() {
     const finish = info => {
       if (settled) return;
       settled = true;
-      resolve(info || null);
+      clearTimeout(timeout);
+      resolve(normalizeSystemMemoryInfo(info));
     };
 
-    setTimeout(() => finish(null), 1500);
+    const timeout = setTimeout(() => finish(null), 1500);
 
     try {
       const maybePromise = chrome.system.memory.getInfo(finish);
@@ -412,18 +419,18 @@ async function getSystemMemoryInfo() {
 function normalizeSystemMemoryInfo(info) {
   if (!info) return null;
 
-  const capacity = Number(info.capacity);
-  const availableCapacity = Number(info.availableCapacity);
-  if (!Number.isFinite(capacity) || !Number.isFinite(availableCapacity) || capacity <= 0) {
+  const { capacity, availableCapacity } = info;
+  if (!Number.isFinite(capacity) || !Number.isFinite(availableCapacity) ||
+      capacity <= 0 || availableCapacity < 0 || availableCapacity > capacity) {
     return null;
   }
 
-  const usedCapacity = Math.max(capacity - availableCapacity, 0);
+  const usedCapacity = capacity - availableCapacity;
   return {
     capacity,
     availableCapacity,
     usedCapacity,
-    usedPercent: Math.min((usedCapacity / capacity) * 100, 100),
+    usedPercent: (usedCapacity / capacity) * 100,
   };
 }
 
@@ -441,13 +448,17 @@ function renderSystemMemoryStat(label, value) {
     </span>`;
 }
 
+let memoryRequest = 0;
+
 async function renderSystemMemoryPanel({ silent = false } = {}) {
+  const request = ++memoryRequest;
   const meter = document.getElementById('systemMemoryMeter');
   const statsEl = document.getElementById('systemMemoryStats');
   const usageEl = document.getElementById('systemMemoryUsage');
   if (!meter || !statsEl || !usageEl) return;
 
-  const snapshot = normalizeSystemMemoryInfo(await getSystemMemoryInfo());
+  const snapshot = await getSystemMemoryInfo();
+  if (request !== memoryRequest) return;
   if (!snapshot) {
     if (silent) return;
     const message = hasSystemMemoryApi()
@@ -470,10 +481,17 @@ async function renderSystemMemoryPanel({ silent = false } = {}) {
     renderSystemMemoryStat('Available', formatMemory(snapshot.availableCapacity)),
     renderSystemMemoryStat('Total', formatMemory(snapshot.capacity)),
   ].join('');
+  return snapshot;
 }
 
-function refreshSystemMemoryAfterSleep() {
-  setTimeout(() => {
-    void renderSystemMemoryPanel({ silent: true });
-  }, 500);
+async function refreshSystemMemoryAfterSleep(before) {
+  // Allow the OS to update its counters after the last discard in this batch.
+  await new Promise(resolve => setTimeout(resolve, 500));
+  if (document.hidden) return;
+  const after = await renderSystemMemoryPanel({ silent: true });
+  if (document.hidden || !before || !after || before.capacity !== after.capacity) return;
+
+  const delta = after.availableCapacity - before.availableCapacity;
+  if (Math.abs(delta) < 512 * 1024) return 'Available unchanged';
+  return `Available ${delta > 0 ? '+' : '−'}${formatMemory(Math.abs(delta))}`;
 }

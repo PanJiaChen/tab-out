@@ -24,15 +24,16 @@ The agent will walk you through it. Takes about 1 minute.
 
 ## Features
 
-- **See all your tabs at a glance** on a clean grid, grouped by domain
-- **Find a tab** with `⌘K` / `Ctrl+K`. Type words from a title or URL. Exact titles come first, followed by partial titles, domains and URLs. Matching text is highlighted. Use `↑` / `↓` to choose a result, then press `Enter` to switch to that tab or open a saved link. Press `Esc` to clear the search.
+- **See all your tabs at a glance** on a clean grid, grouped by domain. Changes in other windows appear automatically while the dashboard is visible. Switching back refreshes the list.
+- **Find a tab** with `⌘K` / `Ctrl+K`. Type words from a title or URL. Exact titles come first, followed by partial titles, domains and URLs. Recently visited tabs come first among equally relevant matches. Matching text is highlighted. Use `↑` / `↓` to choose a result, then press `Enter` to switch to that tab or open a saved link. Press `Esc` to clear the search.
 - **Homepages group** pulls Gmail inbox, X home, YouTube, LinkedIn, GitHub homepages into one card
 - **Free memory without closing work** by sleeping eligible inactive tabs
-- **Check system memory** in the header. Refresh the snapshot to see used, available, and total memory across your device.
+- **Check system memory** in the header. The snapshot refreshes when you return to Tab Out or click refresh. After Sleep, a brief message shows the change in available memory across your device. Other apps can affect it.
 - **Close a tab** with the × button or a middle click on its title.
 - **Undo the last close** within 10 seconds, including Save & close or one batch of duplicates. Undo reopens the URLs in the background. Unsaved form edits and page state may be lost.
 - **Review duplicates** by clicking the `(2x)` badge to see each copy's window and tab position. Select a copy to jump to it, or clean up a whole group in one click.
 - **Tab status indicators** show active/background/sleeping states with compact hoverable bars
+- **Preview a tab** by pausing over its title or focusing it with Tab. The preview shows the original title and URL path. Press Esc to dismiss it.
 - **Click any tab to jump to it** across windows, no new tab opened
 - **Save for later** moves a tab to Saved and closes it. Check it off to move it to the searchable archive.
 - **Localhost grouping** shows port numbers next to each tab so you can tell your vibe coding projects apart

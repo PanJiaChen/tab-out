@@ -31,9 +31,18 @@ const {
     return searchFields.get(tab);
   }
 
-  function getTabSearchResults(query, tabs) {
+  // Remember switches made since the last Chrome snapshot, without changing
+  // the review queue, reordering a live search, or persisting browsing history.
+  const activations = new WeakMap();
+  chrome.tabs.onActivated?.addListener(({ tabId }) => {
+    const tab = openTabs.find(item => item.id === tabId);
+    if (tab) activations.set(tab, Date.now());
+  });
+
+  function getTabSearchResults(query, tabs, { preferRecent = false } = {}) {
     const terms = getTabSearchTerms(query);
     if (!terms.length) return [];
+    const now = Date.now();
     const phrase = terms.join(' ');
     const uniqueTerms = [...new Set(terms)];
     const matches = [];
@@ -46,10 +55,13 @@ const {
         else if (domain.includes(term)) domainHits++;
         else if (!url.includes(term)) continue nextTab;
       }
-      matches.push({ tab, exact: title === phrase, titleHits, domainHits });
+      const visited = preferRecent ? activations.get(tab) ?? tab.lastAccessed : 0;
+      const recent = Number.isFinite(visited) && visited > 0 && visited <= now ? visited : 0;
+      matches.push({ tab, exact: title === phrase, titleHits, domainHits, recent });
     }
-    // Stable ties keep same-URL copies in their original window and tab order.
-    matches.sort((a, b) => b.exact - a.exact || b.titleHits - a.titleHits || b.domainHits - a.domainHits);
+    // Relevance always wins. Equal or missing timestamps keep source order.
+    matches.sort((a, b) => b.exact - a.exact || b.titleHits - a.titleHits ||
+      b.domainHits - a.domainHits || b.recent - a.recent);
     return matches.map(match => match.tab);
   }
 
@@ -100,9 +112,9 @@ const {
   const searchRows = new WeakMap();
 
   function renderTabSearchResults(container, query, tabs) {
-    const matches = getTabSearchResults(query, tabs);
+    const matches = getTabSearchResults(query, tabs, { preferRecent: true });
     if (!matches.length) {
-      container.innerHTML = `<div class="tab-search-empty">No tabs match “${escapeHtml(query)}”</div>`;
+      container.innerHTML = '<div class="tab-search-empty">No matching tabs</div>';
       return;
     }
 
@@ -223,7 +235,7 @@ const {
     const scope = filter === 'duplicates' ? 'duplicate' : filter;
     tabSearch.setAttribute('aria-label', `Search ${scope} tabs`);
     tabSearch.setAttribute('aria-controls', filter === 'saved' ? 'deferredList' : 'openTabsMissions');
-    tabSearch.placeholder = filter === 'saved' ? 'Search saved tabs' : 'Title or URL';
+    tabSearch.placeholder = filter === 'saved' ? 'Search saved tabs' : 'Search tabs';
     scrollBeforeSearch = getTabSearchQuery() ? 0 : null;
     renderOpenTabsView();
     // Another dashboard may have saved or archived a page since our last read.

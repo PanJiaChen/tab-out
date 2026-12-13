@@ -16,8 +16,8 @@ function staleTab(id, overrides = {}) {
 }
 
 function expandReview(document, label = 'Review Test') {
-  const queue = within(document.body).getByRole('region', { name: /needs review/i });
-  const show = within(queue).queryByRole('button', { name: 'Show Needs review' });
+  const queue = within(document.body).getByRole('region', { name: /^review$/i });
+  const show = within(queue).queryByRole('button', { name: 'Show review' });
   if (show) fireEvent.click(show);
   fireEvent.click(within(document.body).getByRole('button', { name: `Review ${label}` }));
 }
@@ -72,8 +72,12 @@ async function loadDashboard({ tabs: initialTabs, deferred = [] }) {
   let nextTabId = Math.max(0, ...tabs.map(item => item.id)) + 1;
   const storage = { deferred: structuredClone(deferred) };
   const tabListeners = {};
-  const tabEvents = Object.fromEntries(['onUpdated', 'onCreated', 'onRemoved', 'onReplaced', 'onMoved', 'onAttached']
-    .map(name => [name, { addListener: listener => { tabListeners[name] = listener; } }]));
+  const tabEvents = Object.fromEntries(['onActivated', 'onUpdated', 'onCreated', 'onRemoved', 'onReplaced', 'onMoved', 'onAttached', 'onDetached']
+    .map(name => {
+      const listeners = [];
+      tabListeners[name] = (...args) => listeners.forEach(listener => listener(...args));
+      return [name, { addListener: listener => listeners.push(listener) }];
+    }));
   const chrome = {
     runtime: { id: 'tab-out-test', getURL: path => new URL(path, extensionUrl).href },
     tabs: {
@@ -87,7 +91,7 @@ async function loadDashboard({ tabs: initialTabs, deferred = [] }) {
         if (!current) throw new Error('No tab with that ID');
         return { ...current };
       }),
-      discard: vi.fn(async () => {}),
+      discard: vi.fn(async id => ({ ...tabs.find(item => item.id === id), discarded: true })),
       remove: vi.fn(async tabIds => {
         const ids = Array.isArray(tabIds) ? tabIds : [tabIds];
         tabs = tabs.filter(item => !ids.includes(item.id));
@@ -153,17 +157,188 @@ async function loadDashboard({ tabs: initialTabs, deferred = [] }) {
   };
 }
 
+describe('system memory feedback', () => {
+  const first = tab({ id: 1, url: 'https://notes.test/doc' });
+  const second = tab({ id: 2, url: 'https://work.test/plan' });
+  const snapshot = availableCapacity => ({ capacity: 16 * gib, availableCapacity });
+  const toast = document => document.getElementById('toastText').textContent;
+  const sleep = document => fireEvent.click(document.querySelector('[data-action="free-memory-all"]'));
+  function visibility(document, hidden) {
+    Object.defineProperty(document, 'hidden', { configurable: true, value: hidden });
+    fireEvent(document, new document.defaultView.Event('visibilitychange'));
+  }
+
+  test('refreshes once on return without polling or losing the last good reading on error', async () => {
+    vi.useFakeTimers();
+    const { chrome, document } = await loadDashboard({ tabs: [first] });
+    const read = chrome.system.memory.getInfo.mockClear();
+    const meter = document.getElementById('systemMemoryMeter');
+    visibility(document, true);
+    await vi.advanceTimersByTimeAsync(60000);
+    expect(read).not.toHaveBeenCalled();
+    read.mockResolvedValueOnce(snapshot(8 * gib));
+    visibility(document, false);
+    await vi.advanceTimersByTimeAsync(60000);
+    expect(read).toHaveBeenCalledTimes(1);
+    expect(meter.getAttribute('aria-valuenow')).toBe('50.0');
+    read.mockRejectedValueOnce(new Error('Unavailable'));
+    visibility(document, true);
+    visibility(document, false);
+    await flushAsyncWork();
+    expect(read).toHaveBeenCalledTimes(2);
+    expect(meter.getAttribute('aria-valuenow')).toBe('50.0');
+  });
+
+  test('an older automatic reading cannot replace a newer manual refresh', async () => {
+    const { chrome, document } = await loadDashboard({ tabs: [] });
+    let finish;
+    chrome.system.memory.getInfo.mockImplementationOnce(callback => { finish = callback; })
+      .mockResolvedValueOnce(snapshot(8 * gib));
+    visibility(document, false);
+    fireEvent.click(document.querySelector('.system-memory-refresh'));
+    await flushAsyncWork();
+    finish(snapshot(2 * gib));
+    await flushAsyncWork();
+    expect(document.getElementById('systemMemoryUsage').textContent).toBe('50.0% used');
+  });
+
+  test.each([
+    [snapshot(5 * gib + 420 * 1024 ** 2), ' · Available +420 MB'],
+    [snapshot(3.5 * gib), ' · Available −1.5 GB'],
+    [snapshot(5 * gib), ' · Available unchanged'],
+    [snapshot(-1), ''],
+    [snapshot(null), ''],
+    [snapshot(17 * gib), ''],
+    [{ capacity: 32 * gib, availableCapacity: 6 * gib }, ''],
+    [null, ''],
+  ])('compares two fresh readings and handles missing or invalid data (%j)', async (after, suffix) => {
+    vi.useFakeTimers();
+    const { chrome, document } = await loadDashboard({ tabs: [first] });
+    const read = chrome.system.memory.getInfo.mockClear()
+      .mockResolvedValueOnce(snapshot(5 * gib)).mockResolvedValueOnce(after);
+    sleep(document);
+    await flushAsyncWork();
+    expect(read).toHaveBeenCalledTimes(1);
+    expect(read.mock.invocationCallOrder[0]).toBeLessThan(chrome.tabs.discard.mock.invocationCallOrder[0]);
+    await vi.advanceTimersByTimeAsync(500);
+    expect(read).toHaveBeenCalledTimes(2);
+    expect(toast(document)).toBe('1 tab put to sleep' + suffix);
+    await vi.advanceTimersByTimeAsync(2600);
+    expect(document.querySelector('#toast.visible')).toBeNull();
+  });
+
+  test('waits for the last discard and counts only confirmed tabs', async () => {
+    vi.useFakeTimers();
+    const { chrome, document } = await loadDashboard({ tabs: [first, second] });
+    const read = chrome.system.memory.getInfo.mockClear();
+    let finish;
+    chrome.tabs.discard.mockResolvedValueOnce(undefined)
+      .mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+    sleep(document);
+    await flushAsyncWork();
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(read).toHaveBeenCalledTimes(1);
+    finish({ ...second, discarded: true });
+    await flushAsyncWork();
+    await vi.advanceTimersByTimeAsync(500);
+    expect(read).toHaveBeenCalledTimes(2);
+    expect(toast(document)).toBe('1 tab put to sleep · Available unchanged');
+  });
+
+  test('keeps Sleep working without the system memory API', async () => {
+    vi.useFakeTimers();
+    const { chrome, document } = await loadDashboard({ tabs: [first] });
+    delete chrome.system.memory;
+    sleep(document);
+    await flushAsyncWork();
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(chrome.tabs.discard).toHaveBeenCalledExactlyOnceWith(first.id);
+    expect(toast(document)).toBe('1 tab put to sleep');
+  });
+
+  test('updates the panel without a delta if the initial reading failed', async () => {
+    vi.useFakeTimers();
+    const { chrome, document } = await loadDashboard({ tabs: [first] });
+    chrome.system.memory.getInfo.mockResolvedValueOnce(null).mockResolvedValueOnce(snapshot(8 * gib));
+    sleep(document);
+    await flushAsyncWork();
+    await vi.advanceTimersByTimeAsync(500);
+    expect(toast(document)).toBe('1 tab put to sleep');
+    expect(document.getElementById('systemMemoryUsage').textContent).toBe('50.0% used');
+  });
+
+  test('a previous group cannot overwrite feedback for a newer sleep action', async () => {
+    vi.useFakeTimers();
+    const { chrome, document } = await loadDashboard({ tabs: [first, second] });
+    const read = chrome.system.memory.getInfo.mockClear();
+    fireEvent.click(document.querySelector('[data-action="free-memory-domain"]'));
+    await flushAsyncWork();
+    await vi.advanceTimersByTimeAsync(200);
+    sleep(document);
+    await flushAsyncWork();
+    read.mockResolvedValueOnce(snapshot(6 * gib)).mockResolvedValueOnce(snapshot(5 * gib));
+    await vi.advanceTimersByTimeAsync(300);
+    expect(toast(document)).toBe('1 tab put to sleep');
+    await vi.advanceTimersByTimeAsync(200);
+    expect(toast(document)).toBe('1 tab put to sleep · Available +1 GB');
+  });
+
+  test('does not report a memory change if Chrome discarded no tabs', async () => {
+    vi.useFakeTimers();
+    const { chrome, document } = await loadDashboard({ tabs: [first] });
+    chrome.tabs.discard.mockResolvedValueOnce(undefined);
+    sleep(document);
+    await flushAsyncWork();
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(toast(document)).toBe('No tabs were put to sleep');
+  });
+
+  test('skips the delayed reading while hidden', async () => {
+    vi.useFakeTimers();
+    const { chrome, document } = await loadDashboard({ tabs: [first] });
+    const read = chrome.system.memory.getInfo.mockClear();
+    sleep(document);
+    await flushAsyncWork();
+    visibility(document, true);
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(read).toHaveBeenCalledTimes(1);
+    expect(toast(document)).toBe('1 tab put to sleep');
+  });
+});
+
 describe('cleanup and dashboard consistency', () => {
   const url = 'https://work.test/article';
   const first = tab({ id: 1, url, title: 'First' });
   const second = tab({ id: 2, url, title: 'Second', windowId: 2 });
+
+  test('keeps search and hover text consistent across views', async () => {
+    const { document } = await loadDashboard({ tabs: [first] });
+    const input = document.getElementById('tabSearch');
+    expect(input.placeholder).toBe('Search tabs');
+    expect(document.querySelector('.system-memory-refresh').title).toBe('Refresh memory usage');
+    expect(document.querySelector('.chip-save').title).toBe('Save for later and close');
+    expect(document.querySelector('.chip-close').title).toBe('Close tab');
+    fireEvent.click(document.querySelector('[data-filter="saved"]'));
+    expect(input.placeholder).toBe('Search saved tabs');
+    fireEvent.input(input, { target: { value: 'missing' } });
+    expect(document.getElementById('deferredEmpty').textContent).toBe('No matching tabs');
+    fireEvent.click(document.querySelector('[data-filter="open"]'));
+    expect(input.placeholder).toBe('Search tabs');
+  });
+
+  test('shows the tab count after a group sleep action', async () => {
+    const { document } = await loadDashboard({ tabs: [first, second] });
+    fireEvent.click(document.querySelector('[data-action="free-memory-domain"]'));
+    await flushAsyncWork();
+    expect(document.getElementById('toastText').textContent).toBe('2 tabs put to sleep');
+  });
 
   test.each([1, 11])('explains %i extra copies on hover and focus without closing anything', async extras => {
     const tabs = Array.from({ length: extras + 1 }, (_, i) => ({ ...first, id: i + 1 }));
     const { chrome, document } = await loadDashboard({ tabs });
     const button = document.querySelector('[data-action="dedup-keep-one"]');
     const tip = document.getElementById(button.getAttribute('aria-describedby'));
-    const action = `Close ${extras} duplicate tab${extras === 1 ? '' : 's'}`;
+    const action = `Close ${extras} duplicate${extras === 1 ? '' : 's'}`;
     expect(button.hasAttribute('title')).toBe(false);
     expect(button.getAttribute('aria-label')).toBe(`${action} in Work Test`);
     expect(tip.hidden).toBe(true);
@@ -171,7 +346,7 @@ describe('cleanup and dashboard consistency', () => {
     fireEvent.pointerOver(button.querySelector('svg'));
     expect(within(document.body).getByRole('tooltip')).toBe(tip);
     expect(tip.querySelector('strong').textContent).toBe(action);
-    expect(tip.textContent).toContain('Keep one copy per URL in this group.');
+    expect(tip.textContent.trim().replace(/\s+/g, ' ')).toBe(`${action} and keep one copy of each page`);
     fireEvent.pointerOut(button, { relatedTarget: tip });
     expect(tip.hidden).toBe(false);
     fireEvent.pointerOut(tip, { relatedTarget: document.body });
@@ -240,6 +415,8 @@ describe('cleanup and dashboard consistency', () => {
     fireEvent.click(document.querySelector(button));
     await flushAsyncWork();
     vi.advanceTimersByTime(600);
+    expect(document.getElementById('reviewUndoText').textContent).toBe(button === '.chip-save' ? 'Saved for later' : 'Tab closed');
+    expect(document.getElementById('reviewUndoButton').textContent).toBe('Undo');
     expect(chrome.tabs.remove).toHaveBeenCalledExactlyOnceWith(1);
     expect(document.querySelector('.domain-card .page-chip')?.dataset.tabId).toBe('2');
     expect(document.querySelector('.missions-empty-state')).toBeNull();
@@ -292,10 +469,12 @@ describe('cleanup and dashboard consistency', () => {
   test.each(['free-memory-all', 'free-memory-domain'])('%s only sleeps tabs eligible when the button was shown', async action => {
     const { chrome, document, setTabs } = await loadDashboard({ tabs: [first, { ...second, pinned: true }] });
     const button = document.querySelector(`[data-action="${action}"]`);
+    expect(button.title).toBe('Free up memory without closing tabs');
     expect(button.textContent).toContain('Sleep 1');
     setTabs([first, second, { ...first, id: 3 }, { ...first, id: 4, url: 'https://new.test/' }]);
     fireEvent.click(button);
     await flushAsyncWork();
+    expect(document.getElementById('toastText').textContent).toBe('1 tab put to sleep');
     expect(chrome.tabs.discard.mock.calls).toEqual([[first.id]]);
     expect(document.querySelector('[data-filter="sleeping"] .num').textContent).toBe('1');
     expect(document.querySelector('[data-action="free-memory-all"]').textContent).toContain('Sleep 3');
@@ -440,6 +619,7 @@ describe('incremental dashboard rendering', () => {
     expect(document.querySelectorAll('.page-chip')).toHaveLength(1);
     expect(document.querySelector('.is-search-current')).toBe(result);
     search(document, 'no such match');
+    expect(document.querySelector('.tab-search-empty').textContent).toBe('No matching tabs');
     expect(document.querySelector('.page-chip')).toBeNull();
     search(document, '');
     expect(document.querySelector('[data-tab-id="2"]')).toBe(gridRow);
@@ -600,6 +780,94 @@ describe('search relevance and keyword highlights', () => {
   });
 });
 
+describe('recent results and tab previews', () => {
+  const url = 'https://github.com/team/repo/pull/42';
+  const title = '修复批量导入 <draft> & 保留用户选择 · Pull Request #42 · team/repo';
+
+  test('uses access time only after relevance, with stable ties and unknown times last', async () => {
+    const now = Date.now();
+    const tabs = [undefined, now - 500, now - 100, now - 100, NaN, now + 60000].map((lastAccessed, id) =>
+      tab({ id, title: 'Release notes', url: 'https://work.test/' + id, lastAccessed }));
+    tabs.push(tab({ id: 6, title: 'Notes', url: 'https://work.test/6', lastAccessed: now - 1000 }));
+    tabs.push(tab({ id: 7, title: 'Home', url: 'https://notes.test/', lastAccessed: now }));
+    const { document } = await loadDashboard({ tabs });
+    const input = document.getElementById('tabSearch');
+    const rows = () => [...document.querySelectorAll('.page-chip[data-tab-id]')].map(row => Number(row.dataset.tabId));
+    const original = rows();
+    fireEvent.input(input, { target: { value: 'notes' } });
+    expect(rows()).toEqual([6, 2, 3, 1, 0, 4, 5, 7]);
+    fireEvent.input(input, { target: { value: '' } });
+    expect(rows()).toEqual(original);
+  });
+
+  test('a new search remembers a switch without moving an active selection or saving history', async () => {
+    const { document, tabListeners, chrome } = await loadDashboard({
+      tabs: [1, 2].map(id => tab({ id, title, url, windowId: id })),
+    });
+    const input = document.getElementById('tabSearch');
+    input.focus();
+    fireEvent.input(input, { target: { value: '批量' } });
+    tabListeners.onActivated({ tabId: 2 });
+    expect(document.querySelector('.is-search-current').dataset.tabId).toBe('1');
+    fireEvent.input(input, { target: { value: '批量导入' } });
+    expect(document.querySelector('.is-search-current').dataset.tabId).toBe('2');
+    fireEvent.keyDown(input, { key: 'Enter' });
+    await flushAsyncWork();
+    expect(chrome.tabs.update).toHaveBeenCalledExactlyOnceWith(2, { active: true });
+    expect(chrome.storage.local.set).not.toHaveBeenCalled();
+  });
+
+  test('preview uses the full original title as text and does not expose URL parameters', async () => {
+    vi.useFakeTimers();
+    const { document, chrome } = await loadDashboard({ tabs: [tab({
+      id: 1, title, url: 'https://name:pass@github.com/team/repo/pull/42?token=test#fragment',
+    })] });
+    const tip = document.getElementById('tabPreview');
+    const target = document.querySelector('.chip-target');
+    expect(target.textContent).toContain('team/repo PR #42');
+    fireEvent.pointerOver(target.querySelector('.chip-text'));
+    vi.advanceTimersByTime(200);
+    expect(tip.hidden).toBe(true);
+    vi.advanceTimersByTime(300);
+    expect(tip.hidden).toBe(false);
+    expect(tip.querySelector('strong').textContent).toBe(title);
+    expect(tip.querySelector('draft')).toBeNull();
+    expect(tip.querySelector('span').textContent).toBe(url);
+    expect(target.getAttribute('aria-describedby')).toBe(tip.id);
+    fireEvent.pointerOut(target, { relatedTarget: document.querySelector('.chip-close') });
+    expect(tip.hidden).toBe(true);
+    expect(target.hasAttribute('aria-describedby')).toBe(false);
+    expect(chrome.tabs.update).not.toHaveBeenCalled();
+    expect(chrome.tabs.remove).not.toHaveBeenCalled();
+  });
+
+  test('dismisses a preview on Escape, scroll or query change and cancels a quick pass', async () => {
+    vi.useFakeTimers();
+    const { document } = await loadDashboard({ tabs: [tab({ id: 1, title, url })] });
+    const target = document.querySelector('.chip-target');
+    const tip = document.getElementById('tabPreview');
+    target.focus();
+    vi.advanceTimersByTime(500);
+    expect(tip.hidden).toBe(false);
+    fireEvent.keyDown(target, { key: 'Escape' });
+    expect(tip.hidden).toBe(true);
+    expect(document.activeElement).toBe(target);
+    fireEvent.pointerOver(target);
+    fireEvent.pointerOut(target);
+    vi.advanceTimersByTime(500);
+    expect(tip.hidden).toBe(true);
+    fireEvent.pointerOver(target);
+    vi.advanceTimersByTime(500);
+    expect(tip.hidden).toBe(false);
+    fireEvent.scroll(document.defaultView);
+    expect(tip.hidden).toBe(true);
+    fireEvent.pointerOver(target);
+    fireEvent.input(document.getElementById('tabSearch'), { target: { value: 'other' } });
+    vi.advanceTimersByTime(500);
+    expect(tip.hidden).toBe(true);
+  });
+});
+
 describe('keyboard search navigation', () => {
   const url = 'https://work.test/notes';
   const tabs = [
@@ -750,7 +1018,9 @@ describe('dashboard filters and layout', () => {
     expect([...document.querySelectorAll('.chip-domain')].map(el => el.textContent))
       .toEqual(['Window 1 · Tab 4', 'Window 2 · Tab 2']);
     expect(document.querySelector('.free-memory, [data-action="dedup-keep-one"]')).toBeNull();
-    expect(document.querySelector('[data-action="dedup-all-keep-one"]').textContent).toBe('Review 1 extra tab');
+    const review = document.querySelector('[data-action="dedup-all-keep-one"]');
+    expect(review.textContent).toBe('Review duplicates');
+    expect(review.title).toBe('1 extra tab to review');
     fireEvent.click(document.querySelector('[data-tab-id="20"] .chip-target'));
     await flushAsyncWork();
     expect(chrome.tabs.update).toHaveBeenCalledWith(20, { active: true });
@@ -1014,7 +1284,7 @@ describe('new tab dashboard seam', () => {
     const page = within(document.body);
 
     fireEvent.click(document.querySelector('[data-filter="duplicates"]'));
-    fireEvent.click(page.getByRole('button', { name: /Review 3 extra tabs/i }));
+    fireEvent.click(page.getByRole('button', { name: /Review duplicates/i }));
     await flushAsyncWork();
 
     const dialog = page.getByRole('dialog', { name: /review duplicate tabs/i });
@@ -1072,7 +1342,7 @@ describe('new tab dashboard seam', () => {
     expect(alphaChip.querySelector('.chip-state-bar').getAttribute('aria-label')).toMatch(/Sleeping tab/i);
   });
 
-  test('keeps Needs Review collapsed until the user expands its groups', async () => {
+  test('keeps Review collapsed until the user expands its groups', async () => {
     vi.useFakeTimers({ now: new Date('2026-07-05T12:00:00Z') });
     const { document } = await loadDashboard({
       tabs: [
@@ -1120,14 +1390,14 @@ describe('new tab dashboard seam', () => {
     const page = within(document.body);
     const firstDomainCard = document.querySelector('.domain-card');
 
-    const reviewQueue = page.getByRole('region', { name: /needs review/i });
+    const reviewQueue = page.getByRole('region', { name: /^review$/i });
     expect(within(reviewQueue).getByRole('button', { name: /show/i }).getAttribute('aria-expanded')).toBe('false');
     expect(within(reviewQueue).queryByText('Figma')).toBeNull();
 
     fireEvent.click(within(reviewQueue).getByRole('button', { name: /show/i }));
 
-    const expandedQueue = page.getByRole('region', { name: /needs review/i });
-    const collapseButton = within(expandedQueue).getByRole('button', { name: /collapse needs review/i });
+    const expandedQueue = page.getByRole('region', { name: /^review$/i });
+    const collapseButton = within(expandedQueue).getByRole('button', { name: /collapse review/i });
     expect(collapseButton.getAttribute('aria-expanded')).toBe('true');
     expect(collapseButton.classList.contains('action-btn')).toBe(false);
     expect(within(expandedQueue).getByText('Figma')).toBeTruthy();
@@ -1137,7 +1407,7 @@ describe('new tab dashboard seam', () => {
 
     fireEvent.click(collapseButton);
 
-    expect(within(page.getByRole('region', { name: /needs review/i })).queryByText('Figma')).toBeNull();
+    expect(within(page.getByRole('region', { name: /^review$/i })).queryByText('Figma')).toBeNull();
     expect(document.querySelector('.domain-card') === firstDomainCard).toBe(true);
   });
 
@@ -1152,26 +1422,26 @@ describe('new tab dashboard seam', () => {
     });
     const page = within(document.body);
     const firstDomainCard = document.querySelector('.domain-card');
-    const collapsedQueue = page.getByRole('region', { name: /needs review/i });
+    const collapsedQueue = page.getByRole('region', { name: /^review$/i });
     fireEvent.click(within(collapsedQueue).getByRole('button', { name: /show/i }));
-    const reviewQueue = page.getByRole('region', { name: /needs review/i });
+    const reviewQueue = page.getByRole('region', { name: /^review$/i });
 
     fireEvent.click(within(reviewQueue).getByRole('button', { name: /review figma/i }));
     await flushAsyncWork();
 
-    const expandedReview = page.getByRole('region', { name: /needs review/i });
+    const expandedReview = page.getByRole('region', { name: /^review$/i });
     expect(within(expandedReview).getByRole('button', { name: 'Old design' })).toBeTruthy();
     expect(within(expandedReview).getByRole('button', { name: 'Old flow' })).toBeTruthy();
     expect(within(expandedReview).queryByRole('button', { name: 'Current design' })).toBeNull();
     expect(document.querySelector('.domain-card') === firstDomainCard).toBe(true);
 
-    const refreshedQueue = page.getByRole('region', { name: /needs review/i });
-    const snoozeButton = within(refreshedQueue.querySelector('[data-review-row-id="1"]')).getByRole('button', { name: 'Keep 30d' });
+    const refreshedQueue = page.getByRole('region', { name: /^review$/i });
+    const snoozeButton = within(refreshedQueue.querySelector('[data-review-row-id="1"]')).getByRole('button', { name: 'Keep for 30 days' });
     fireEvent.click(snoozeButton);
     await flushAsyncWork();
 
-    expect(within(page.getByRole('region', { name: /needs review/i })).queryByRole('button', { name: 'Old design' })).toBeNull();
-    expect(within(page.getByRole('region', { name: /needs review/i })).getByRole('button', { name: 'Old flow' })).toBeTruthy();
+    expect(within(page.getByRole('region', { name: /^review$/i })).queryByRole('button', { name: 'Old design' })).toBeNull();
+    expect(within(page.getByRole('region', { name: /^review$/i })).getByRole('button', { name: 'Old flow' })).toBeTruthy();
     const [[{ reviewSnoozesByUrl }]] = chrome.storage.local.set.mock.calls.slice(-1);
     expect(Object.keys(reviewSnoozesByUrl).sort()).toEqual([
       'https://www.figma.com/file/old-design',
@@ -1193,9 +1463,9 @@ describe('new tab dashboard seam', () => {
       ],
     });
     const page = within(document.body);
-    const collapsedQueue = page.getByRole('region', { name: /needs review/i });
+    const collapsedQueue = page.getByRole('region', { name: /^review$/i });
     fireEvent.click(within(collapsedQueue).getByRole('button', { name: /show/i }));
-    const reviewQueue = page.getByRole('region', { name: /needs review/i });
+    const reviewQueue = page.getByRole('region', { name: /^review$/i });
     const labels = [...reviewQueue.querySelectorAll('.needs-review-copy strong')].map(item => item.textContent);
 
     expect(labels).toEqual(['Seven Test', 'Six Test', 'Five Test', 'Four Test', 'Three Test', 'Two Test']);
@@ -1322,6 +1592,181 @@ describe('new tab dashboard seam', () => {
   });
 });
 
+describe('live tab updates', () => {
+  const first = tab({ id: 1, title: 'Plan A', url: 'https://work.test/a', index: 0 });
+  const second = tab({ id: 2, title: 'Plan B', url: 'https://other.test/b', index: 1 });
+  const settle = () => vi.advanceTimersByTimeAsync(100);
+  const chip = (document, id) => document.querySelector(`.page-chip[data-tab-id="${id}"]`);
+
+  test('coalesces window and navigation events, keeps unrelated cards, and never writes', async () => {
+    vi.useFakeTimers();
+    const { chrome, document, setTabs, tabListeners } = await loadDashboard({ tabs: [first, second] });
+    const original = chip(document, 1);
+    const third = { ...second, id: 3, windowId: 7, url: 'https://third.test/' };
+    chrome.tabs.query.mockClear();
+    setTabs([first, { ...second, title: 'Updated' }, third]);
+    tabListeners.onCreated(third);
+    tabListeners.onDetached(2, {});
+    tabListeners.onAttached(2, {});
+    tabListeners.onMoved(2, {});
+    tabListeners.onUpdated(2, { title: 'Updated' });
+    expect(chrome.tabs.query).not.toHaveBeenCalled();
+    await settle();
+    expect(chrome.tabs.query).toHaveBeenCalledTimes(1);
+    expect(chip(document, 1)).toBe(original);
+    expect(chip(document, 2).textContent).toContain('Updated');
+    expect(chip(document, 3)).toBeTruthy();
+    expect(document.getElementById('statTabs').textContent).toBe('3');
+    setTabs([first, { ...second, url: first.url }]);
+    tabListeners.onRemoved(3, {});
+    tabListeners.onUpdated(2, { url: first.url });
+    await settle();
+    expect(document.querySelectorAll('.domain-card')).toHaveLength(1);
+    expect(document.querySelector('[data-filter="duplicates"] .num').textContent).toBe('2');
+    expect(document.querySelector('.chip-dupe-badge').textContent).toBe('(2x)');
+    expect(chrome.tabs.remove).not.toHaveBeenCalled();
+    expect(chrome.tabs.discard).not.toHaveBeenCalled();
+    expect(chrome.tabs.update).not.toHaveBeenCalled();
+    expect(chrome.storage.local.set).not.toHaveBeenCalled();
+  });
+
+  test('ignores unsupported changes, preserves the last good read, and retries a transient failure once', async () => {
+    vi.useFakeTimers();
+    const { chrome, document, setTabs, tabListeners } = await loadDashboard({ tabs: [first] });
+    chrome.tabs.query.mockClear();
+    tabListeners.onUpdated(1, { favIconUrl: 'other' });
+    await settle();
+    expect(chrome.tabs.query).not.toHaveBeenCalled();
+    setTabs([second]);
+    chrome.tabs.query.mockRejectedValueOnce(new Error('unavailable'));
+    tabListeners.onReplaced(2, 1);
+    await settle();
+    expect(chip(document, 1)).toBeTruthy();
+    await vi.advanceTimersByTimeAsync(1500);
+    expect(chip(document, 2)).toBeTruthy();
+    expect(chrome.tabs.query).toHaveBeenCalledTimes(2);
+  });
+
+  test('suspends hidden pages, including in-flight reads, and reconciles once on return', async () => {
+    vi.useFakeTimers();
+    const { chrome, document, setTabs, tabListeners } = await loadDashboard({ tabs: [first] });
+    const visibility = hidden => {
+      Object.defineProperty(document, 'hidden', { configurable: true, value: hidden });
+      fireEvent(document, new document.defaultView.Event('visibilitychange'));
+    };
+    let finish;
+    chrome.tabs.query.mockClear().mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+    tabListeners.onCreated(second);
+    await settle();
+    visibility(true);
+    setTabs([second]);
+    tabListeners.onRemoved(1);
+    finish([]);
+    await settle();
+    expect(chip(document, 1)).toBeTruthy();
+    expect(chrome.tabs.query).toHaveBeenCalledTimes(1);
+    visibility(false);
+    await settle();
+    expect(chip(document, 1)).toBeNull();
+    expect(chip(document, 2)).toBeTruthy();
+    expect(chrome.tabs.query).toHaveBeenCalledTimes(2);
+  });
+
+  test('retains search selection and updates sleeping, active and pinned states without changing filters', async () => {
+    vi.useFakeTimers();
+    const { document, setTabs, tabListeners } = await loadDashboard({ tabs: [first, second] });
+    const input = document.getElementById('tabSearch');
+    input.focus();
+    fireEvent.input(input, { target: { value: 'plan' } });
+    fireEvent.keyDown(input, { key: 'ArrowDown' });
+    setTabs([{ ...second, title: 'Revised plan', discarded: true }, { ...first, active: true }]);
+    tabListeners.onUpdated(2, { discarded: true });
+    tabListeners.onActivated({ tabId: 1 });
+    await settle();
+    expect(document.activeElement).toBe(input);
+    expect(input.value).toBe('plan');
+    expect(document.querySelector('.is-search-current')).toBe(chip(document, 2));
+    expect(chip(document, 1).classList.contains('is-active-tab')).toBe(true);
+    expect(chip(document, 2).classList.contains('is-sleeping-tab')).toBe(true);
+    fireEvent.click(document.querySelector('[data-filter="sleeping"]'));
+    setTabs([{ ...first, pinned: true }, second]);
+    tabListeners.onUpdated(1, { pinned: true });
+    tabListeners.onUpdated(2, { discarded: false });
+    await settle();
+    expect(document.querySelector('[aria-pressed="true"]').dataset.filter).toBe('sleeping');
+    expect(document.querySelector('.tab-search-empty')).toBeTruthy();
+    fireEvent.keyDown(input, { key: 'Escape' });
+    fireEvent.click(document.querySelector('[data-filter="open"]'));
+    expect(document.querySelector('[data-action="free-memory-all"]').textContent).toContain('Sleep 1');
+  });
+
+  test('keeps filtered columns and focused titles stable when other domains disappear', async () => {
+    vi.useFakeTimers();
+    const sleeping = [first, second].map(t => ({ ...t, discarded: true }));
+    const { document, setTabs, tabListeners } = await loadDashboard({ tabs: sleeping });
+    document.documentElement.style.setProperty('--columns', '2');
+    fireEvent.click(document.querySelector('[data-filter="sleeping"]'));
+    const button = chip(document, 2).querySelector('.chip-target');
+    const column = button.closest('.tab-column');
+    button.focus();
+    setTabs([sleeping[1]]);
+    tabListeners.onRemoved(1);
+    await settle();
+    expect(chip(document, 2).closest('.tab-column')).toBe(column);
+    expect(document.activeElement).toBe(button);
+    setTabs([{ ...sleeping[1], title: 'Updated' }]);
+    tabListeners.onUpdated(2, { title: 'Updated' });
+    await settle();
+    expect(document.activeElement).toBe(chip(document, 2).querySelector('.chip-target'));
+    expect(document.activeElement.textContent).toContain('Updated');
+  });
+
+  test('refreshes counters without replacing Saved rows or moving keyboard focus', async () => {
+    vi.useFakeTimers();
+    const saved = { id: '1', title: 'Saved item', url: first.url, savedAt: reviewNow.toISOString() };
+    const { document, chrome, setTabs, tabListeners } = await loadDashboard({ tabs: [first], deferred: [saved] });
+    fireEvent.click(document.querySelector('[data-filter="saved"]'));
+    await flushAsyncWork();
+    const link = document.querySelector('.deferred-title');
+    link.focus();
+    chrome.storage.local.get.mockClear();
+    setTabs([first, second]);
+    tabListeners.onCreated(second);
+    await settle();
+    expect(document.getElementById('statTabs').textContent).toBe('2');
+    expect(document.activeElement).toBe(link);
+    expect(chrome.storage.local.get).not.toHaveBeenCalled();
+    expect(chrome.storage.local.set).not.toHaveBeenCalled();
+  });
+
+  test('keeps expanded copies and duplicate decisions synchronized across window moves', async () => {
+    vi.useFakeTimers();
+    const copy = { ...second, url: first.url };
+    const { document, setTabs, tabListeners } = await loadDashboard({ tabs: [first, copy] });
+    fireEvent.click(document.querySelector('.chip-dupe-badge'));
+    setTabs([first, { ...copy, windowId: 4, index: 3 }]);
+    tabListeners.onAttached(2);
+    await settle();
+    expect(chip(document, 2).textContent).toContain('Window 2 · Tab 4');
+    fireEvent.click(document.querySelector('[data-filter="duplicates"]'));
+    fireEvent.click(document.querySelector('[data-action="dedup-all-keep-one"]'));
+    await flushAsyncWork();
+    const keep = '[data-action="keep-duplicate-tab"][data-tab-id="2"]';
+    fireEvent.click(document.querySelector(keep));
+    setTabs([first, copy, { ...copy, id: 3 }]);
+    tabListeners.onCreated({ id: 3 });
+    await settle();
+    expect(document.querySelector(keep).getAttribute('aria-pressed')).toBe('true');
+    expect(document.querySelectorAll('.duplicate-review-tab')).toHaveLength(3);
+    setTabs([first]);
+    tabListeners.onRemoved(2);
+    tabListeners.onRemoved(3);
+    await settle();
+    expect(document.getElementById('duplicateReviewModal').hidden).toBe(true);
+    expect(document.querySelector('.container').inert).toBe(false);
+  });
+});
+
 describe('Now playing', () => {
   const player = tab({ id: 10, title: 'Radio', url: 'https://radio.test/live', index: 0, audible: true });
 
@@ -1342,6 +1787,7 @@ describe('Now playing', () => {
   });
 
   test('tracks playback, title, mute and close events without losing focus on a continuing source', async () => {
+    vi.useFakeTimers();
     const { document, setTabs, tabListeners } = await loadDashboard({ tabs: [] });
     const strip = document.getElementById('playingTabs');
     expect(strip.hidden).toBe(true);
@@ -1350,7 +1796,7 @@ describe('Now playing', () => {
       const changed = { ...player, ...patch };
       setTabs([changed]);
       tabListeners.onUpdated(player.id, patch, changed);
-      await flushAsyncWork();
+      await vi.advanceTimersByTimeAsync(100);
     }
     await change({ audible: true });
     const button = within(strip).getByRole('button', { name: 'Radio' });
@@ -1367,20 +1813,22 @@ describe('Now playing', () => {
     await change({ audible: true });
     setTabs([]);
     tabListeners.onRemoved(player.id, { windowId: 1 });
-    await flushAsyncWork();
+    await vi.advanceTimersByTimeAsync(100);
     expect(strip.hidden).toBe(true);
     expect(strip.querySelector('button')).toBeNull();
   });
 
   test('ignores a stale audio query when a source is replaced mid-refresh', async () => {
+    vi.useFakeTimers();
     const { chrome, document, setTabs, tabListeners } = await loadDashboard({ tabs: [] });
     let resolveFirst;
     chrome.tabs.query.mockImplementationOnce(() => new Promise(resolve => { resolveFirst = resolve; }));
     tabListeners.onUpdated(player.id, { audible: true }, player);
+    await vi.advanceTimersByTimeAsync(100);
     setTabs([{ ...player, id: 20, title: 'Replacement' }]);
     tabListeners.onReplaced(20, player.id);
     resolveFirst([player]);
-    await flushAsyncWork();
+    await vi.advanceTimersByTimeAsync(100);
     const strip = document.getElementById('playingTabs');
     expect(within(strip).getAllByRole('button').map(button => button.dataset.tabId)).toEqual(['20']);
   });
@@ -1485,7 +1933,7 @@ describe('dashboard close and Undo', () => {
     const { document, chrome } = await loadDashboard({ tabs: [a, b, extraB, extraA] });
     await clickAction(document, 'dedup-keep-one');
     expect(chrome.tabs.remove).toHaveBeenCalledExactlyOnceWith([3, 4]);
-    expect(document.getElementById('reviewUndoText').textContent).toContain('2 duplicates');
+    expect(document.getElementById('reviewUndoText').textContent).toBe('2 duplicates closed');
     chrome.tabs.create.mockRejectedValueOnce(new Error('Try later'));
     vi.spyOn(console, 'warn').mockImplementation(() => {});
     await clickAction(document, 'undo-close');
@@ -1525,7 +1973,7 @@ describe('dashboard close and Undo', () => {
   });
 });
 
-describe('inline Needs Review actions', () => {
+describe('inline Review actions', () => {
   test('closes exactly the clicked URL copy and reopens it in its original position', async () => {
     vi.useFakeTimers({ now: reviewNow });
     const first = staleTab(1);
@@ -1561,11 +2009,11 @@ describe('inline Needs Review actions', () => {
     const { document, chrome, storage } = await loadDashboard({ tabs: [first, staleTab(2, { url: first.url, windowId: 2 }), staleTab(3)] });
     expandReview(document);
     chrome.storage.local.set.mockRejectedValueOnce(new Error('Storage unavailable'));
-    await actOnReview(document, 1, 'Keep 30d');
+    await actOnReview(document, 1, 'Keep for 30 days');
     expect(document.querySelector('[data-review-row-id="1"]')).toBeTruthy();
     expect(document.querySelector('[data-review-row-id="2"]')).toBeTruthy();
     expect(within(document.body).getByRole('alert').textContent).toMatch(/Storage unavailable/);
-    await actOnReview(document, 1, 'Keep 30d');
+    await actOnReview(document, 1, 'Keep for 30 days');
     expect(storage.reviewSnoozesByUrl).toEqual({ [first.url]: reviewNow.getTime() + 30 * 86400000 });
     expect(document.querySelector('[data-review-row-id="1"]')).toBeNull();
     expect(document.querySelector('[data-review-row-id="2"]')).toBeNull();
@@ -1653,17 +2101,17 @@ describe('inline Needs Review actions', () => {
     expandReview(document);
     setTabs([...tabs, staleTab(5, { url: 'https://new.test/a', lastAccessed: reviewNow.getTime() - 40 * 86400000 }), staleTab(6)]);
     await actOnReview(document, 1, 'Close');
-    let queue = within(document.body).getByRole('region', { name: /needs review/i });
+    let queue = within(document.body).getByRole('region', { name: /^review$/i });
     expect(within(queue).getByText(/All reviewed. Choose another group/)).toBeTruthy();
     expect(within(queue).getByRole('button', { name: 'Review Second Test' }).getAttribute('aria-expanded')).toBe('false');
     expect(queue.querySelector('[data-review-row-id="6"]')).toBeNull();
     const search = within(document.body).getByRole('searchbox', { name: /Search open tabs/i });
     fireEvent.input(search, { target: { value: 'anything' } });
     fireEvent.click(within(document.body).getByRole('button', { name: 'Clear search' }));
-    queue = within(document.body).getByRole('region', { name: /needs review/i });
+    queue = within(document.body).getByRole('region', { name: /^review$/i });
     expect([...queue.querySelectorAll('.needs-review-copy strong')].map(item => item.textContent)).toEqual(['Review Test', 'Second Test', 'Third Test', 'Fourth Test']);
     fireEvent.click(within(queue).getByRole('button', { name: 'Review Second Test' }));
-    queue = within(document.body).getByRole('region', { name: /needs review/i });
+    queue = within(document.body).getByRole('region', { name: /^review$/i });
     expect(within(queue).getByRole('button', { name: 'Review page 2' })).toBeTruthy();
     expect(queue.querySelectorAll('.review-group-body:not([hidden])')).toHaveLength(1);
   });

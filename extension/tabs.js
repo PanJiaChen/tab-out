@@ -90,18 +90,19 @@ const {
    * fetchOpenTabs()
    *
    * Rebuild the groups and counts from one Chrome snapshot. Returns whether
-   * the rows changed, so sleep actions can update just the status indicators.
+   * the rows changed, or null when no snapshot was applied.
    */
-  async function fetchOpenTabs() {
+  async function fetchOpenTabs({ current = () => true } = {}) {
     const request = ++tabQuerySequence;
     let tabs;
     try {
       tabs = await chrome.tabs.query({});
     } catch {
-      tabs = [];
+      // A failed read is not an empty browser. Keep the last good snapshot.
+      return null;
     }
-    // Consecutive cleanup actions can finish out of order.
-    if (request < lastAppliedQuery) return false;
+    // A live refresh can lose a race to another event or an explicit action.
+    if (!current() || request < lastAppliedQuery) return null;
     lastAppliedQuery = request;
     const previous = openTabs;
     const now = Date.now();
@@ -349,6 +350,7 @@ const {
 
   async function discardTabsInBackground(candidates) {
     let changed = false;
+    let slept = 0;
     for (const { id, url } of candidates) {
       // A later item in the queue may have changed while Chrome discarded earlier tabs.
       const live = await getLiveTab(id, url);
@@ -372,6 +374,7 @@ const {
           const candidate = findReviewTab(id);
           if (candidate?.url === url) candidate.id = sleeping.id;
         }
+        if (sleeping?.discarded) slept++;
       } catch (err) {
         console.warn('[tab-out] Could not discard tab:', id, err);
       }
@@ -380,6 +383,7 @@ const {
       await fetchOpenTabs();
       renderOpenTabsView();
     }
+    return slept;
   }
 
   function sleepTabsOptimistically(tabs) {
@@ -394,11 +398,9 @@ const {
     }
 
     scheduleFreedFeedbackCleanup();
-    void discardTabsInBackground(candidates);
-
     return {
-      candidates: candidates.length,
-      slept: candidates.length,
+      count: candidates.length,
+      completed: discardTabsInBackground(candidates),
     };
   }
 

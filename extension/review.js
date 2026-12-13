@@ -147,7 +147,7 @@ const {
           }
           if (target) {
             await chrome.tabs.remove(target.id);
-            setCloseUndo([target], action === 'review-save' ? 'Saved & closed' : 'Tab closed', {
+            setCloseUndo([target], action === 'review-save' ? 'Saved for later' : 'Tab closed', {
               reviewTarget: candidate,
               createdSavedId: action === 'review-save' ? candidate.createdSavedId : null,
             });
@@ -186,16 +186,20 @@ const {
     const attrs = `data-review-tab-id="${tab.id}" ${reviewBusy ? 'disabled' : ''}`;
     return `<div class="review-tab" data-review-row-id="${tab.id}">
       <div class="review-tab-info">
-        <button class="review-tab-title" data-action="review-focus" data-review-tab-id="${tab.id}" title="${escapeHtml(tab.url)}">${escapeHtml(title)}</button>
+        <button class="review-tab-title" data-action="review-focus" data-review-tab-id="${tab.id}" data-preview-url="${escapeHtml(tab.url)}">${escapeHtml(title)}</button>
         <span class="review-tab-meta">${escapeHtml(hostname)} · Last opened ${formatInactiveDuration(tab.lastAccessed)} ago${escapeHtml(copyLabel)}</span>
       </div>
       <div class="review-tab-actions" aria-label="Actions for ${escapeHtml(title)}">
         <button class="action-btn review-close" data-action="review-close" ${attrs}>Close</button>
         <button class="action-btn review-save" data-action="review-save" ${attrs}>Save &amp; close</button>
-        <button class="action-btn review-keep" data-action="review-keep" ${attrs}>Keep 30d</button>
+        <button class="action-btn review-keep" data-action="review-keep" ${attrs}>Keep for 30 days</button>
       </div>
       ${tab.error ? `<p class="review-tab-error" role="alert">${escapeHtml(tab.error)}</p>` : ''}
     </div>`;
+  }
+
+  function formatReviewCount(count) {
+    return count === 1 ? '1 tab needs review' : `${count} tabs need review`;
   }
 
   function renderNeedsReview() {
@@ -204,7 +208,7 @@ const {
 
     const groupCount = reviewGroups.length;
     const tabCount = reviewGroups.reduce((total, group) => total + getRemainingReviewTabs(group).length, 0);
-    const summary = tabCount === 0 ? 'All reviewed for now' : `${groupCount} group${groupCount === 1 ? '' : 's'} · ${tabCount} tab${tabCount === 1 ? '' : 's'} need review`;
+    const summary = tabCount === 0 ? 'All reviewed for now' : `${groupCount} group${groupCount === 1 ? '' : 's'} · ${formatReviewCount(tabCount)}`;
 
     const rows = reviewGroups.map((group, index) => {
       const { label } = group;
@@ -220,7 +224,7 @@ const {
         <div class="needs-review-row">
           <div class="needs-review-copy">
             <strong>${escapeHtml(label)}</strong>
-            <span>${count ? `${count} tab${count === 1 ? '' : 's'} need review · oldest ${oldestFor}` : 'All reviewed'}</span>
+            <span>${count ? `${formatReviewCount(count)} · oldest ${oldestFor}` : 'All reviewed'}</span>
           </div>
           <div class="needs-review-actions">
             <button class="action-btn review-tabs" data-action="review-tabs" data-review-domain="${escapeHtml(domain)}" aria-expanded="${expanded}" aria-controls="${panelId}" aria-label="${expanded ? 'Collapse' : 'Review'} ${escapeHtml(label)}">${expanded ? 'Collapse' : 'Review'}</button>
@@ -228,19 +232,19 @@ const {
         </div>
         <div class="review-group-body" id="${panelId}" ${expanded ? '' : 'hidden'}>
           ${candidates.length ? candidates.map(tab => renderReviewCandidate(tab, group)).join('') : '<p class="review-complete" role="status">All reviewed. Choose another group when you are ready.</p>'}
-          ${candidates.length ? '<p class="review-hint">Keep 30d leaves tabs open and hides the same URL from review for 30 days.</p>' : ''}
+          ${candidates.length ? '<p class="review-hint">Kept tabs stay open. Review skips all copies of the same URL for 30 days.</p>' : ''}
         </div>
         </div>`;
     }).join('');
 
     return `
-      <section class="needs-review${isNeedsReviewExpanded ? ' is-expanded' : ''}" aria-label="Needs review">
+      <section class="needs-review${isNeedsReviewExpanded ? ' is-expanded' : ''}" aria-label="Review">
         <div class="needs-review-summary">
           <div>
-            <div class="needs-review-heading">Needs review</div>
+            <div class="needs-review-heading">Review</div>
             <span>${summary}</span>
           </div>
-          <button class="needs-review-toggle" data-action="toggle-needs-review" aria-expanded="${isNeedsReviewExpanded}" aria-label="${isNeedsReviewExpanded ? 'Collapse' : 'Show'} Needs review">
+          <button class="needs-review-toggle" data-action="toggle-needs-review" aria-expanded="${isNeedsReviewExpanded}" aria-label="${isNeedsReviewExpanded ? 'Collapse' : 'Show'} review">
             <span>${isNeedsReviewExpanded ? 'Collapse' : 'Show'}</span>
             <span class="needs-review-toggle-chevron" aria-hidden="true">⌄</span>
           </button>

@@ -771,6 +771,37 @@ html { scroll-padding-top: var(--head-height, 172px); }
   color: var(--accent-rose);
 }
 
+/* Single shared preview, outside the cards' clipping and stacking contexts. */
+.tab-preview {
+  position: fixed;
+  z-index: 10;
+  width: max-content;
+  max-width: min(410px, calc(100% - 24px));
+  max-height: calc(100vh - 24px);
+  overflow: hidden;
+  overflow-wrap: anywhere;
+  pointer-events: none;
+  padding: 10px 13px;
+  border-radius: 9px;
+  background: var(--ink);
+  color: var(--warm-gray);
+  box-shadow: 0 4px 16px rgba(26, 22, 19, 0.16);
+  font: 400 12px/1.5 var(--font-body);
+}
+
+.tab-preview strong {
+  display: block;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--paper);
+}
+
+.tab-preview span:not(:empty) {
+  display: block;
+  margin-top: 3px;
+  opacity: 0.84;
+}
+
 /* ---- Tab rows ---- */
 .mission-pages {
   display: flex;
@@ -1248,6 +1279,8 @@ html { scroll-padding-top: var(--head-height, 172px); }
 
 /* ---- Toast notification ---- */
 .toast {
+  width: max-content;
+  max-width: calc(100vw - 32px);
   position: fixed;
   bottom: 32px;
   left: 50%;
@@ -1275,6 +1308,7 @@ html { scroll-padding-top: var(--head-height, 172px); }
 }
 
 .toast svg {
+  flex-shrink: 0;
   width: 16px;
   height: 16px;
   color: var(--status-active);
@@ -1282,7 +1316,6 @@ html { scroll-padding-top: var(--head-height, 172px); }
 
 .review-undo-toast[hidden] { display: none; }
 .review-undo-toast.visible { pointer-events: auto; }
-.review-undo-toast { width: max-content; max-width: calc(100vw - 32px); }
 .duplicate-review-dialog .review-undo-toast {
   position: static;
   flex-shrink: 0;
