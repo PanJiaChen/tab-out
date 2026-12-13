@@ -169,11 +169,15 @@ function renderOpenTabsView({ syncing = false } = {}) {
   const saved = activeFilter === 'saved';
   const filtered = activeFilter !== 'open' || Boolean(query);
   document.body.toggleAttribute('data-filtered', filtered);
-  document.getElementById('openTabsSection').style.display = saved ? 'none' : 'block';
+  const reviewing = activeFilter === 'review';
+  document.getElementById('openTabsSection').style.display = saved || reviewing ? 'none' : 'block';
+  document.getElementById('reviewPanel').hidden = !reviewing;
   document.getElementById('deferredColumn').hidden = !saved;
   renderOpenTabsSectionCount(views);
-  // Preserve the fixed review session and any in-progress edits in Saved.
-  if (!syncing) renderNeedsReviewMount({ hidden: filtered });
+  if (reviewing) {
+    renderReviewPanel(views.review);
+    return;
+  }
   if (saved) {
     parkedGrid = null;
     if (!syncing) renderSavedView();
@@ -316,7 +320,11 @@ document.addEventListener('click', async (e) => {
 
   if (action === 'expand-chips' || action === 'collapse-chips') return toggleOverflow(action, actionEl);
   if (action === 'check-deferred' || action === 'dismiss-deferred') return handleSavedClick(action, actionEl);
-  if (action === 'toggle-needs-review' || action.startsWith('review-')) return handleReviewClick(action, actionEl);
+  if (action.startsWith('review-')) {
+    // A second click can land on the next suggestion after the first row disappears.
+    if (e.detail > 1 && ['review-close', 'review-save', 'review-keep'].includes(action)) return;
+    return handleReviewClick(action, actionEl);
+  }
   await handleCleanupClick(action, actionEl);
 });
 

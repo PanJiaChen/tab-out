@@ -1,6 +1,6 @@
 'use strict';
 
-// Groups point into the current snapshot. Needs Review takes its own snapshot.
+// Groups point into the current snapshot. Review uses the same snapshot as the grid.
 let openTabs = [];
 let domainGroups = [];
 const cardSlots = new Map();
@@ -184,6 +184,7 @@ const {
     const duplicates = getDuplicateTabGroups(open);
     return {
       open,
+      review: getReviewTabs(),
       sleeping: open.filter(tab => tab.discarded),
       duplicates: duplicates.flatMap(group => group.tabs),
       extraCopies: duplicates.reduce((total, group) => total + group.tabs.length - 1, 0),
@@ -371,8 +372,6 @@ const {
           if (!sleeping.discarded || !matchesCurrentUrl(sleeping, url)) continue;
           const until = freedFeedbackUntilByTabId.get(id);
           if (until) freedFeedbackUntilByTabId.set(sleeping.id, until);
-          const candidate = findReviewTab(id);
-          if (candidate?.url === url) candidate.id = sleeping.id;
         }
         if (sleeping?.discarded) slept++;
       } catch (err) {

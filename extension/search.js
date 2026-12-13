@@ -179,6 +179,7 @@ const {
   let selectedSearchRow = null;
 
   function searchRowId(row) {
+    if (row.dataset.reviewRowId) return `search-review-${row.dataset.reviewRowId}`;
     return row.dataset.tabId ? `search-tab-${row.dataset.tabId}` : `search-saved-${encodeURIComponent(row.dataset.deferredId)}`;
   }
 
@@ -191,17 +192,18 @@ const {
       return;
     }
     row.classList.add('is-search-current');
-    const target = row.querySelector('.chip-target, .deferred-title');
+    const target = row.querySelector('.chip-target, .deferred-title, .review-tab-title');
     target.id = searchRowId(row);
     tabSearch.setAttribute('aria-activedescendant', target.id);
   }
 
   function syncSearchSelection(step = 0) {
     if (document.activeElement !== tabSearch || !getTabSearchQuery()) return selectSearchRow(null);
-    // Saved and open results can both be mounted. Only walk the visible filter.
-    const selector = activeFilter === 'saved'
-      ? '#deferredList .deferred-item:not(.checked, .removing)'
-      : '#openTabsMissions .search-results-card .page-chip[data-tab-id]';
+    // Inactive views can stay mounted. Only walk the visible filter.
+    const selector = {
+      saved: '#deferredList .deferred-item:not(.checked, .removing)',
+      review: '#reviewPanel .review-tab',
+    }[activeFilter] || '#openTabsMissions .search-results-card .page-chip[data-tab-id]';
     const rows = [...document.querySelectorAll(selector)];
     if (!rows.length) return selectSearchRow(null);
     // Preserve the selected copy by ID when a sibling closes or the layout changes.
@@ -233,9 +235,11 @@ const {
     selectSearchRow(null);
     activeFilter = filter;
     const scope = filter === 'duplicates' ? 'duplicate' : filter;
-    tabSearch.setAttribute('aria-label', `Search ${scope} tabs`);
-    tabSearch.setAttribute('aria-controls', filter === 'saved' ? 'deferredList' : 'openTabsMissions');
-    tabSearch.placeholder = filter === 'saved' ? 'Search saved tabs' : 'Search tabs';
+    const controls = { saved: 'deferredList', review: 'reviewPanel' };
+    const prompts = { saved: 'Search saved tabs', review: 'Search suggestions' };
+    tabSearch.setAttribute('aria-label', prompts[filter] || `Search ${scope} tabs`);
+    tabSearch.setAttribute('aria-controls', controls[filter] || 'openTabsMissions');
+    tabSearch.placeholder = prompts[filter] || 'Search tabs';
     scrollBeforeSearch = getTabSearchQuery() ? 0 : null;
     renderOpenTabsView();
     // Another dashboard may have saved or archived a page since our last read.
@@ -267,7 +271,8 @@ const {
       if (e.key === 'Enter') {
         e.preventDefault();
         if (e.repeat || !selectedSearchRow.isConnected) return;
-        if (activeFilter === 'saved') selectedSearchRow.querySelector('.deferred-title').click();
+        if (activeFilter === 'review') selectedSearchRow.querySelector('.review-tab-title').click();
+        else if (activeFilter === 'saved') selectedSearchRow.querySelector('.deferred-title').click();
         else void handleTabAction('focus-tab', selectedSearchRow);
         return;
       }
@@ -297,7 +302,7 @@ const {
   tabSearch.addEventListener('blur', () => selectSearchRow(null));
   document.querySelector('main').addEventListener('pointermove', e => {
     if (!selectedSearchRow || (!e.movementX && !e.movementY)) return;
-    const row = e.target.closest('.search-results-card .page-chip, .deferred-item:not(.checked, .removing)');
+    const row = e.target.closest('.search-results-card .page-chip, .deferred-item:not(.checked, .removing), #reviewPanel .review-tab');
     if (row) selectSearchRow(row);
   });
   document.querySelector('.tab-filters').addEventListener('click', e => {

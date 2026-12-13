@@ -15,11 +15,9 @@ function staleTab(id, overrides = {}) {
     lastAccessed: reviewNow.getTime() - 20 * 86400000, ...overrides });
 }
 
-function expandReview(document, label = 'Review Test') {
-  const queue = within(document.body).getByRole('region', { name: /^review$/i });
-  const show = within(queue).queryByRole('button', { name: 'Show review' });
-  if (show) fireEvent.click(show);
-  fireEvent.click(within(document.body).getByRole('button', { name: `Review ${label}` }));
+function openReview(document) {
+  fireEvent.click(document.querySelector('[data-filter="review"]'));
+  return within(document.body).getByRole('region', { name: 'Review' });
 }
 
 async function actOnReview(document, id, action) {
@@ -505,8 +503,9 @@ describe('cleanup and dashboard consistency', () => {
     fireEvent.click(document.querySelector('[data-action="free-memory-domain"]'));
     await flushAsyncWork();
     expect(document.querySelector('.page-chip.is-freed-tab')?.dataset.tabId).toBe('42');
-    expandReview(document);
+    openReview(document);
     expect(document.querySelector('.review-tab').dataset.reviewRowId).toBe('42');
+    fireEvent.click(document.querySelector('[data-filter="open"]'));
     fireEvent.input(document.getElementById('tabSearch'), { target: { value: 'review' } });
     expect(document.querySelector('.search-results-card .is-sleeping-tab').dataset.tabId).toBe('42');
     fireEvent.click(document.querySelector('[data-action="clear-tab-search"]'));
@@ -1011,7 +1010,7 @@ describe('dashboard filters and layout', () => {
 
   test('counts copies separately and targets the selected copy without exposing bulk actions', async () => {
     const { chrome, document } = await loadDashboard({ tabs: [...copies, unique] });
-    expect([...document.querySelectorAll('[data-filter] .num')].map(el => el.textContent)).toEqual(['3', '2', '1', '0']);
+    expect([...document.querySelectorAll('[data-filter] .num')].map(el => el.textContent)).toEqual(['3', '1', '2', '1', '0']);
     expect(ids(document)).toEqual([10, 30]);
     select(document, 'duplicates');
     expect(ids(document)).toEqual([10, 20]);
@@ -1100,8 +1099,9 @@ describe('dashboard filters and layout', () => {
     select(document, 'sleeping');
     select(document, 'open');
     expect(document.querySelector('[data-action="collapse-chips"]').getAttribute('aria-expanded')).toBe('true');
-    expandReview(document);
+    openReview(document);
     await actOnReview(document, 11, 'Close');
+    select(document, 'open');
     expect(columns()[1]).toEqual(['domain-last.test']);
     fireEvent.click(document.getElementById('reviewUndoButton'));
     await flushAsyncWork();
@@ -1342,7 +1342,7 @@ describe('new tab dashboard seam', () => {
     expect(alphaChip.querySelector('.chip-state-bar').getAttribute('aria-label')).toMatch(/Sleeping tab/i);
   });
 
-  test('keeps Review collapsed until the user expands its groups', async () => {
+  test('keeps Review separate from All tabs and excludes protected pages and Homepages', async () => {
     vi.useFakeTimers({ now: new Date('2026-07-05T12:00:00Z') });
     const { document } = await loadDashboard({
       tabs: [
@@ -1390,28 +1390,18 @@ describe('new tab dashboard seam', () => {
     const page = within(document.body);
     const firstDomainCard = document.querySelector('.domain-card');
 
-    const reviewQueue = page.getByRole('region', { name: /^review$/i });
-    expect(within(reviewQueue).getByRole('button', { name: /show/i }).getAttribute('aria-expanded')).toBe('false');
-    expect(within(reviewQueue).queryByText('Figma')).toBeNull();
-
-    fireEvent.click(within(reviewQueue).getByRole('button', { name: /show/i }));
-
-    const expandedQueue = page.getByRole('region', { name: /^review$/i });
-    const collapseButton = within(expandedQueue).getByRole('button', { name: /collapse review/i });
-    expect(collapseButton.getAttribute('aria-expanded')).toBe('true');
-    expect(collapseButton.classList.contains('action-btn')).toBe(false);
-    expect(within(expandedQueue).getByText('Figma')).toBeTruthy();
-    expect(within(expandedQueue).getByText('2 tabs need review · oldest 9 days')).toBeTruthy();
-    expect(within(expandedQueue).queryByText('Homepages')).toBeNull();
-    expect(document.querySelector('.domain-card') === firstDomainCard).toBe(true);
-
-    fireEvent.click(collapseButton);
-
-    expect(within(page.getByRole('region', { name: /^review$/i })).queryByText('Figma')).toBeNull();
-    expect(document.querySelector('.domain-card') === firstDomainCard).toBe(true);
+    expect(page.queryByRole('region', { name: 'Review' })).toBeNull();
+    expect(document.querySelector('[data-filter="review"] .num').textContent).toBe('2');
+    const queue = openReview(document);
+    expect([...queue.querySelectorAll('.review-tab-title')].map(el => el.textContent)).toEqual(['Old design', 'Old flow']);
+    expect(within(queue).getByText('Last opened 9 days ago')).toBeTruthy();
+    expect(document.getElementById('openTabsSection').style.display).toBe('none');
+    fireEvent.click(document.querySelector('[data-filter="open"]'));
+    expect(page.queryByRole('region', { name: 'Review' })).toBeNull();
+    expect(document.querySelector('.domain-card')).toBe(firstDomainCard);
   });
 
-  test('expands stale tabs inline and keeps a single URL for 30 days', async () => {
+  test('shows stale tabs and keeps a single URL for 30 days', async () => {
     vi.useFakeTimers({ now: new Date('2026-07-05T12:00:00Z') });
     const { chrome, document } = await loadDashboard({
       tabs: [
@@ -1422,13 +1412,7 @@ describe('new tab dashboard seam', () => {
     });
     const page = within(document.body);
     const firstDomainCard = document.querySelector('.domain-card');
-    const collapsedQueue = page.getByRole('region', { name: /^review$/i });
-    fireEvent.click(within(collapsedQueue).getByRole('button', { name: /show/i }));
-    const reviewQueue = page.getByRole('region', { name: /^review$/i });
-
-    fireEvent.click(within(reviewQueue).getByRole('button', { name: /review figma/i }));
-    await flushAsyncWork();
-
+    openReview(document);
     const expandedReview = page.getByRole('region', { name: /^review$/i });
     expect(within(expandedReview).getByRole('button', { name: 'Old design' })).toBeTruthy();
     expect(within(expandedReview).getByRole('button', { name: 'Old flow' })).toBeTruthy();
@@ -1448,7 +1432,7 @@ describe('new tab dashboard seam', () => {
     ].sort());
   });
 
-  test('shows at most six review groups ordered by their oldest stale tab', async () => {
+  test('shows suggestions from all domains in order of inactivity', async () => {
     vi.useFakeTimers({ now: new Date('2026-07-05T12:00:00Z') });
     const daysAgo = (days) => new Date('2026-07-05T12:00:00Z').getTime() - days * 24 * 60 * 60 * 1000;
     const { document } = await loadDashboard({
@@ -1463,12 +1447,9 @@ describe('new tab dashboard seam', () => {
       ],
     });
     const page = within(document.body);
-    const collapsedQueue = page.getByRole('region', { name: /^review$/i });
-    fireEvent.click(within(collapsedQueue).getByRole('button', { name: /show/i }));
-    const reviewQueue = page.getByRole('region', { name: /^review$/i });
-    const labels = [...reviewQueue.querySelectorAll('.needs-review-copy strong')].map(item => item.textContent);
-
-    expect(labels).toEqual(['Seven Test', 'Six Test', 'Five Test', 'Four Test', 'Three Test', 'Two Test']);
+    const reviewQueue = openReview(document);
+    const labels = [...reviewQueue.querySelectorAll('.review-tab-title')].map(item => item.textContent);
+    expect(labels).toEqual(['Seven', 'Six', 'Five', 'Four', 'Three', 'Two', 'One']);
   });
 
   test('search shows a flat list for case-insensitive terms and restores domain groups when cleared', async () => {
@@ -1973,21 +1954,141 @@ describe('dashboard close and Undo', () => {
   });
 });
 
-describe('inline Review actions', () => {
+describe('Review filters and live suggestions', () => {
+  const ids = document => [...document.querySelectorAll('.review-tab')].map(row => Number(row.dataset.reviewRowId));
+  const segment = (document, key) => fireEvent.click(document.querySelector(`[data-segment="${key}"]`));
+  const counter = document => document.querySelector('[data-filter="review"] .num').textContent;
+
+  test('uses exact URLs, sorts copies first and applies the seven-day boundary only to inactive tabs', async () => {
+    vi.useFakeTimers({ now: reviewNow });
+    const first = staleTab(1);
+    const boundary = reviewNow.getTime() - 7 * 86400000;
+    const { document, chrome } = await loadDashboard({ tabs: [
+      first, staleTab(2, { url: first.url, lastAccessed: reviewNow.getTime() }),
+      staleTab(3, { lastAccessed: boundary }), staleTab(4, { lastAccessed: boundary + 1 }),
+      staleTab(5, { url: first.url + '?view=2' }), staleTab(6, { lastAccessed: undefined }),
+      staleTab(7, { url: 'https://github.com/' }), staleTab(8, { url: 'https://github.com/' }),
+      staleTab(9, { pendingUrl: 'https://new.test/' }),
+    ] });
+    openReview(document);
+    expect(ids(document)).toEqual([1, 5, 3]);
+    segment(document, 'copies');
+    expect(ids(document)).toEqual([1]);
+    expect(document.querySelector('.review-save')).toBeNull();
+    segment(document, 'inactive');
+    expect(ids(document)).toEqual([5, 3]);
+    expect(counter(document)).toBe('3');
+    expect(chrome.tabs.remove).not.toHaveBeenCalled();
+  });
+
+  test('compares only eligible extra copies and never exposes private address parts', async () => {
+    const url = 'https://person:secret@work.test/path?key=value#notes';
+    const { document, chrome } = await loadDashboard({ tabs: [
+      tab({ id: 1, url, windowId: 1, title: 'Notes' }),
+      tab({ id: 2, url, windowId: 2, pinned: true }),
+      tab({ id: 3, url, index: 2, active: true }),
+      tab({ id: 4, url, audible: true }),
+    ] });
+    openReview(document);
+    expect(ids(document)).toEqual([1]);
+    fireEvent.click(document.querySelector('.review-copy'));
+    const details = document.querySelector('.review-comparison').textContent;
+    expect(details).toContain('Window 1 · Tab 3 · Active');
+    expect(details).toContain('https://work.test/path');
+    expect(details).not.toMatch(/secret|key=value|#notes/);
+    expect(chrome.tabs.remove).not.toHaveBeenCalled();
+  });
+
+  test.each(['gone', 'navigating', 'replaced', 'active', 'pinned', 'audible'])('refuses a changed duplicate pair (%s)', async change => {
+    const keep = staleTab(1);
+    const extra = staleTab(2, { url: keep.url });
+    const { document, chrome, setTabs } = await loadDashboard({ tabs: [keep, extra] });
+    openReview(document);
+    const changed = change === 'navigating' ? { ...keep, pendingUrl: 'https://other.test' }
+      : change === 'replaced' ? { ...keep, id: 3 } : keep;
+    setTabs([...(change === 'gone' ? [] : [changed]), { ...extra, [change]: true }]);
+    await actOnReview(document, 2, 'Close copy');
+    expect(chrome.tabs.remove).not.toHaveBeenCalled();
+    expect(document.querySelector('.review-tab-error')).toBeTruthy();
+  });
+
+  test('search and keyboard selection stay scoped to the selected segment as tabs change', async () => {
+    vi.useFakeTimers({ now: reviewNow });
+    const first = staleTab(1);
+    const initial = [first, staleTab(2, { url: first.url }), staleTab(3), staleTab(4)];
+    const { document, chrome, setTabs, tabListeners } = await loadDashboard({ tabs: initial });
+    openReview(document);
+    segment(document, 'inactive');
+    const input = document.getElementById('tabSearch');
+    input.focus();
+    fireEvent.input(input, { target: { value: 'review' } });
+    expect(ids(document)).toEqual([3, 4]);
+    fireEvent.keyDown(input, { key: 'ArrowDown' });
+    setTabs([...initial, staleTab(5)]);
+    tabListeners.onCreated(staleTab(5));
+    await vi.advanceTimersByTimeAsync(100);
+    expect(ids(document)).toEqual([3, 4, 5]);
+    expect(counter(document)).toBe('4');
+    expect(input.getAttribute('aria-activedescendant')).toBe('search-review-4');
+    fireEvent.keyDown(input, { key: 'Enter' });
+    await flushAsyncWork();
+    expect(chrome.tabs.update).toHaveBeenCalledExactlyOnceWith(4, { active: true });
+    fireEvent.keyDown(input, { key: 'Escape' });
+    expect(input.value).toBe('');
+    expect(document.querySelector('[data-segment="inactive"]').getAttribute('aria-pressed')).toBe('true');
+  });
+
+  test('Keep and Undo affect only the chosen URL and never reopen a tab', async () => {
+    vi.useFakeTimers({ now: reviewNow });
+    const first = staleTab(1);
+    const { document, chrome, storage } = await loadDashboard({ tabs: [first, staleTab(2)] });
+    openReview(document);
+    await actOnReview(document, 1, 'Keep for 30 days');
+    expect(ids(document)).toEqual([2]);
+    const other = 'https://other.test/';
+    storage.reviewSnoozesByUrl[other] = reviewNow.getTime() + 86400000;
+    fireEvent.click(document.getElementById('reviewUndoButton'));
+    await flushAsyncWork();
+    expect(ids(document)).toEqual([1, 2]);
+    expect(Object.keys(storage.reviewSnoozesByUrl)).toEqual([other]);
+    expect(chrome.tabs.create).not.toHaveBeenCalled();
+    expect(chrome.tabs.remove).not.toHaveBeenCalled();
+  });
+
+  test('Undo does not overwrite a later Keep from another dashboard', async () => {
+    vi.useFakeTimers({ now: reviewNow });
+    const first = staleTab(1);
+    const { document, storage } = await loadDashboard({ tabs: [first] });
+    openReview(document);
+    await actOnReview(document, 1, 'Keep for 30 days');
+    const later = storage.reviewSnoozesByUrl[first.url] + 1000;
+    storage.reviewSnoozesByUrl[first.url] = later;
+    fireEvent.click(document.getElementById('reviewUndoButton'));
+    await flushAsyncWork();
+    expect(storage.reviewSnoozesByUrl[first.url]).toBe(later);
+    expect(ids(document)).toEqual([]);
+  });
+});
+
+
+describe('Review actions', () => {
   test('closes exactly the clicked URL copy and reopens it in its original position', async () => {
     vi.useFakeTimers({ now: reviewNow });
     const first = staleTab(1);
     const second = staleTab(2, { url: first.url, title: 'Second copy', windowId: 2, index: 5 });
     const { document, chrome } = await loadDashboard({ tabs: [first, second] });
-    expandReview(document);
-    await actOnReview(document, 2, 'Close');
+    openReview(document);
+    await actOnReview(document, 2, 'Close copy');
     expect(chrome.tabs.remove.mock.calls).toEqual([[2]]);
     expect(document.querySelector('[data-review-row-id="1"]')).toBeTruthy();
     expect(document.querySelector('[data-review-row-id="2"]')).toBeNull();
     fireEvent.click(within(document.body).getByRole('button', { name: 'Undo' }));
     await flushAsyncWork();
     expect(chrome.tabs.create).toHaveBeenCalledExactlyOnceWith({ url: first.url, windowId: 2, index: 5, active: false });
-    expect(document.querySelector('[data-review-row-id="3"]')).toBeTruthy();
+    // Undo created the most recently accessed copy, so it is now the one retained.
+    expect(document.querySelector('.review-tab').dataset.reviewRowId).toBe('1');
+    fireEvent.click(document.querySelector('.review-copy'));
+    expect(document.querySelector('.review-comparison div').textContent).toContain('Window 2 · Tab 6');
     expect(within(document.body).queryByRole('button', { name: 'Undo' })).toBeNull();
   });
 
@@ -1995,7 +2096,7 @@ describe('inline Review actions', () => {
     vi.useFakeTimers({ now: reviewNow });
     const first = staleTab(1);
     const { document, chrome } = await loadDashboard({ tabs: [first, staleTab(2, { url: first.url, title: 'Other window', windowId: 2 })] });
-    expandReview(document);
+    openReview(document);
     fireEvent.click(within(document.body).getByRole('button', { name: 'Other window' }));
     await flushAsyncWork();
     expect(chrome.tabs.update).toHaveBeenCalledExactlyOnceWith(2, { active: true });
@@ -2007,13 +2108,13 @@ describe('inline Review actions', () => {
     vi.useFakeTimers({ now: reviewNow });
     const first = staleTab(1);
     const { document, chrome, storage } = await loadDashboard({ tabs: [first, staleTab(2, { url: first.url, windowId: 2 }), staleTab(3)] });
-    expandReview(document);
+    openReview(document);
     chrome.storage.local.set.mockRejectedValueOnce(new Error('Storage unavailable'));
-    await actOnReview(document, 1, 'Keep for 30 days');
-    expect(document.querySelector('[data-review-row-id="1"]')).toBeTruthy();
+    await actOnReview(document, 2, 'Keep for 30 days');
+    expect(document.querySelector('[data-review-row-id="1"]')).toBeNull();
     expect(document.querySelector('[data-review-row-id="2"]')).toBeTruthy();
     expect(within(document.body).getByRole('alert').textContent).toMatch(/Storage unavailable/);
-    await actOnReview(document, 1, 'Keep for 30 days');
+    await actOnReview(document, 2, 'Keep for 30 days');
     expect(storage.reviewSnoozesByUrl).toEqual({ [first.url]: reviewNow.getTime() + 30 * 86400000 });
     expect(document.querySelector('[data-review-row-id="1"]')).toBeNull();
     expect(document.querySelector('[data-review-row-id="2"]')).toBeNull();
@@ -2021,10 +2122,20 @@ describe('inline Review actions', () => {
     expect(chrome.tabs.remove).not.toHaveBeenCalled();
   });
 
+  test('ignores a second click that lands on a different row after removal', async () => {
+    vi.useFakeTimers({ now: reviewNow });
+    const { document, chrome } = await loadDashboard({ tabs: [staleTab(1), staleTab(2)] });
+    openReview(document);
+    await actOnReview(document, 1, 'Close');
+    fireEvent.click(document.querySelector('.review-close'), { detail: 2 });
+    await flushAsyncWork();
+    expect(chrome.tabs.remove).toHaveBeenCalledExactlyOnceWith(1);
+  });
+
   test('does not close a page when saving fails', async () => {
     vi.useFakeTimers({ now: reviewNow });
     const { document, chrome, storage } = await loadDashboard({ tabs: [staleTab(1)] });
-    expandReview(document);
+    openReview(document);
     chrome.storage.local.set.mockRejectedValueOnce(new Error('Quota exceeded'));
     await actOnReview(document, 1, 'Save & close');
     expect(chrome.tabs.remove).not.toHaveBeenCalled();
@@ -2036,7 +2147,7 @@ describe('inline Review actions', () => {
     vi.useFakeTimers({ now: reviewNow });
     const existing = { id: 'old-archive', url: staleTab(1).url, title: 'Archived page', completed: true, savedAt: reviewNow.toISOString() };
     const { document, chrome, storage } = await loadDashboard({ tabs: [staleTab(1)], deferred: [existing] });
-    expandReview(document);
+    openReview(document);
     chrome.tabs.remove.mockRejectedValueOnce(new Error('Close failed'));
     await actOnReview(document, 1, 'Save & close');
     expect(storage.deferred).toHaveLength(2);
@@ -2053,7 +2164,7 @@ describe('inline Review actions', () => {
     vi.useFakeTimers({ now: reviewNow });
     const existing = { id: 'existing', url: staleTab(1).url, title: 'Already saved', completed: false, savedAt: reviewNow.toISOString() };
     const { document, storage } = await loadDashboard({ tabs: [staleTab(1)], deferred: [existing] });
-    expandReview(document);
+    openReview(document);
     await actOnReview(document, 1, 'Save & close');
     expect(storage.deferred).toEqual([existing]);
     fireEvent.click(within(document.body).getByRole('button', { name: 'Undo' }));
@@ -2064,7 +2175,7 @@ describe('inline Review actions', () => {
   test('retains only the last successful close for ten seconds and falls back when its window is gone', async () => {
     vi.useFakeTimers({ now: reviewNow });
     const { document, chrome } = await loadDashboard({ tabs: [staleTab(1), staleTab(2, { windowId: 2 })] });
-    expandReview(document);
+    openReview(document);
     await actOnReview(document, 1, 'Close');
     vi.advanceTimersByTime(9000);
     await actOnReview(document, 2, 'Close');
@@ -2073,7 +2184,10 @@ describe('inline Review actions', () => {
     fireEvent.click(within(document.body).getByRole('button', { name: 'Undo' }));
     await flushAsyncWork();
     expect(chrome.tabs.create).toHaveBeenCalledExactlyOnceWith({ url: staleTab(2).url, active: false, windowId: 1 });
-    await actOnReview(document, 3, 'Close');
+    // A freshly reopened tab has no seven-day history, so close it from All tabs.
+    fireEvent.click(document.querySelector('[data-filter="open"]'));
+    fireEvent.click(document.querySelector('[data-tab-id="3"] .chip-close'));
+    await flushAsyncWork();
     vi.advanceTimersByTime(10000);
     expect(within(document.body).queryByRole('button', { name: 'Undo' })).toBeNull();
   });
@@ -2081,7 +2195,7 @@ describe('inline Review actions', () => {
   test('retries Undo after a storage failure without reopening another copy', async () => {
     vi.useFakeTimers({ now: reviewNow });
     const { document, chrome, storage } = await loadDashboard({ tabs: [staleTab(1)] });
-    expandReview(document);
+    openReview(document);
     await actOnReview(document, 1, 'Save & close');
     chrome.storage.local.set.mockRejectedValueOnce(new Error('Storage offline'));
     fireEvent.click(within(document.body).getByRole('button', { name: 'Undo' }));
@@ -2094,32 +2208,27 @@ describe('inline Review actions', () => {
     expect(storage.deferred).toEqual([]);
   });
 
-  test('keeps the original groups and rows across actions, search and collapsing', async () => {
+  test('updates review membership after cleanup and restores the filtered list after search', async () => {
     vi.useFakeTimers({ now: reviewNow });
     const tabs = [staleTab(1), staleTab(2, { url: 'https://second.test/a' }), staleTab(3, { url: 'https://third.test/a' }), staleTab(4, { url: 'https://fourth.test/a', lastAccessed: reviewNow.getTime() - 8 * 86400000 })];
     const { document, setTabs } = await loadDashboard({ tabs });
-    expandReview(document);
+    openReview(document);
     setTabs([...tabs, staleTab(5, { url: 'https://new.test/a', lastAccessed: reviewNow.getTime() - 40 * 86400000 }), staleTab(6)]);
     await actOnReview(document, 1, 'Close');
-    let queue = within(document.body).getByRole('region', { name: /^review$/i });
-    expect(within(queue).getByText(/All reviewed. Choose another group/)).toBeTruthy();
-    expect(within(queue).getByRole('button', { name: 'Review Second Test' }).getAttribute('aria-expanded')).toBe('false');
-    expect(queue.querySelector('[data-review-row-id="6"]')).toBeNull();
-    const search = within(document.body).getByRole('searchbox', { name: /Search open tabs/i });
+    const queue = document.getElementById('reviewPanel');
+    const ids = () => [...queue.querySelectorAll('.review-tab')].map(el => Number(el.dataset.reviewRowId));
+    expect(ids()).toEqual([5, 2, 3, 6, 4]);
+    const search = document.getElementById('tabSearch');
     fireEvent.input(search, { target: { value: 'anything' } });
+    expect(within(queue).getByText('No matching tabs')).toBeTruthy();
     fireEvent.click(within(document.body).getByRole('button', { name: 'Clear search' }));
-    queue = within(document.body).getByRole('region', { name: /^review$/i });
-    expect([...queue.querySelectorAll('.needs-review-copy strong')].map(item => item.textContent)).toEqual(['Review Test', 'Second Test', 'Third Test', 'Fourth Test']);
-    fireEvent.click(within(queue).getByRole('button', { name: 'Review Second Test' }));
-    queue = within(document.body).getByRole('region', { name: /^review$/i });
-    expect(within(queue).getByRole('button', { name: 'Review page 2' })).toBeTruthy();
-    expect(queue.querySelectorAll('.review-group-body:not([hidden])')).toHaveLength(1);
+    expect(ids()).toEqual([5, 2, 3, 6, 4]);
   });
 
   test('refuses to close a candidate whose URL or protected state changed', async () => {
     vi.useFakeTimers({ now: reviewNow });
     const { document, chrome, setTabs } = await loadDashboard({ tabs: [staleTab(1)] });
-    expandReview(document);
+    openReview(document);
     setTabs([staleTab(1, { url: 'https://review.test/unsaved-work' })]);
     await actOnReview(document, 1, 'Close');
     expect(chrome.tabs.remove).not.toHaveBeenCalled();
@@ -2134,10 +2243,10 @@ describe('inline Review actions', () => {
     expect(chrome.storage.local.set).not.toHaveBeenCalled();
   });
 
-  test('prevents double clicks while closing and returns keyboard focus to the group when complete', async () => {
+  test('prevents double clicks while closing and returns keyboard focus to the segment when complete', async () => {
     vi.useFakeTimers({ now: reviewNow });
     const { document, chrome } = await loadDashboard({ tabs: [staleTab(1)] });
-    expandReview(document);
+    openReview(document);
     let finishClose;
     const remove = chrome.tabs.remove.getMockImplementation();
     chrome.tabs.remove.mockImplementationOnce(id => new Promise(resolve => { finishClose = async () => { await remove(id); resolve(); }; }));
@@ -2149,8 +2258,8 @@ describe('inline Review actions', () => {
     expect(chrome.tabs.remove).toHaveBeenCalledTimes(1);
     await finishClose();
     await flushAsyncWork();
-    expect(document.getElementById('openTabsSection').style.display).toBe('block');
-    expect(document.activeElement.getAttribute('aria-label')).toBe('Collapse Review Test');
+    expect(document.getElementById('openTabsSection').style.display).toBe('none');
+    expect(document.activeElement.dataset.segment).toBe('all');
     expect(within(document.body).getByText('All reviewed for now')).toBeTruthy();
   });
 });
@@ -2193,7 +2302,7 @@ describe('Saved for Later titles', () => {
     vi.useFakeTimers({ now: reviewNow });
     const page = staleTab(1, { title: '' });
     const { document, storage } = await loadDashboard({ tabs: [page] });
-    expandReview(document);
+    openReview(document);
     await actOnReview(document, page.id, 'Save & close');
     expect(storage.deferred).toMatchObject([{ url: page.url, title: page.url }]);
   });

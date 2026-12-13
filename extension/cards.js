@@ -100,7 +100,7 @@ function renderTabChip(tab, groupDomain, count = 1, { showDomain = false, filter
     ${toggle ? `<button class="chip-dupe-badge" type="button" data-action="toggle-copies" aria-expanded="${inlineCopy}" title="${toggleLabel}" aria-label="${toggleLabel} of ${safeTitle}">(${count}x)</button>` : ''}
     <div class="chip-actions">
       <button class="chip-action chip-save" data-action="defer-single-tab" data-tab-url="${safeUrl}" title="Save for later and close" aria-label="Save and close ${actionTitle}">
-        <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" stroke-width="2" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" d="M17.593 3.322c1.1.128 1.907 1.077 1.907 2.185V21L12 17.25 4.5 21V5.507c0-1.108.806-2.057 1.907-2.185a48.507 48.507 0 0 1 11.186 0Z" /></svg>
+        ${ICONS.bookmark}
       </button>
       <button class="chip-action chip-close" data-action="close-single-tab" data-tab-url="${safeUrl}" title="Close tab" aria-label="Close ${actionTitle}">${ICONS.close}</button>
     </div>

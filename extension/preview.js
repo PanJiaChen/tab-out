@@ -1,5 +1,18 @@
 'use strict';
 
+function previewAddress(url) {
+  try {
+    const parsed = new URL(url);
+    parsed.username = '';
+    parsed.password = '';
+    parsed.search = '';
+    parsed.hash = '';
+    return parsed.href;
+  } catch {
+    return '';
+  }
+}
+
 // One preview for dashboard rows, review candidates and saved links.
 const syncTabPreview = (() => {
   const preview = document.getElementById('tabPreview');
@@ -31,19 +44,6 @@ const syncTabPreview = (() => {
     const top = below + height <= innerHeight - margin ? below : above;
     preview.style.left = Math.max(margin, Math.min(rect.left, width - preview.offsetWidth - margin)) + 'px';
     preview.style.top = Math.max(margin, top) + 'px';
-  }
-
-  function previewAddress(url) {
-    try {
-      const parsed = new URL(url);
-      parsed.username = '';
-      parsed.password = '';
-      parsed.search = '';
-      parsed.hash = '';
-      return parsed.href;
-    } catch {
-      return '';
-    }
   }
 
   function show() {

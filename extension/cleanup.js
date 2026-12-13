@@ -1,7 +1,7 @@
 'use strict';
 
 const {
-  closeDuplicateReview, setCloseUndo, renderCloseUndo, syncDuplicateReview, handleTabAction,
+  closeDuplicateReview, setCloseUndo, setKeepUndo, renderCloseUndo, syncDuplicateReview, handleTabAction,
   handleCleanupClick
 } = (() => {
   let closeUndo = null;
@@ -163,16 +163,19 @@ const {
 
   // One successful action (including a whole duplicate cleanup) owns the 10s Undo.
   function setCloseUndo(tabs, message, { createdSavedId, reviewTarget } = {}) {
-    const entries = tabs.map(tab => {
-      const candidate = findReviewTab(tab.id);
-      const match = candidate?.url === tab.url ? candidate : null;
-      if (match) match.handled = true;
-      return { tab, candidate: match, restored: false };
-    });
+    const entries = tabs.map(tab => ({ tab, restored: false }));
     // Restore lower indices first so later insertions do not shift them.
     entries.sort((a, b) => a.tab.windowId - b.tab.windowId || a.tab.index - b.tab.index);
+    setUndo({ entries, message, createdSavedId, reviewTarget });
+  }
+
+  function setKeepUndo(reviewTarget, until) {
+    setUndo({ message: 'Kept open · Hidden for 30 days', reviewTarget, until });
+  }
+
+  function setUndo(operation) {
     clearTimeout(closeUndoTimer);
-    closeUndo = { entries, message, createdSavedId, reviewTarget, expiresAt: Date.now() + CLOSE_UNDO_MS };
+    closeUndo = { ...operation, expiresAt: Date.now() + CLOSE_UNDO_MS };
     closeUndoTimer = setTimeout(renderCloseUndo, CLOSE_UNDO_MS);
     document.getElementById('toast').classList.remove('visible');
     renderCloseUndo();
@@ -185,11 +188,13 @@ const {
     toast.classList.toggle('visible', Boolean(closeUndo));
     if (!closeUndo) return;
     document.getElementById('reviewUndoText').textContent = closeUndo.message;
-    document.getElementById('reviewUndoButton').disabled = reviewBusy;
+    const button = document.getElementById('reviewUndoButton');
+    button.disabled = reviewBusy;
+    button.title = closeUndo.until ? 'Show this URL in Review again' : 'Reopen closed tabs in the background within 10 seconds';
   }
 
   async function reopenTab(entry, missingBefore) {
-    const { tab, candidate } = entry;
+    const { tab } = entry;
     const destination = { url: tab.url, active: false };
     if (tab.pinned) destination.pinned = true;
     try {
@@ -205,29 +210,34 @@ const {
     }
     const restored = await chrome.tabs.create(destination);
     entry.restored = true;
-    if (candidate) {
-      Object.assign(candidate, {
-        id: restored.id, windowId: restored.windowId, index: restored.index,
-        lastAccessed: restored.lastAccessed || Date.now(), handled: false, error: '',
-      });
-    }
+    return restored;
   }
 
   async function undoClose() {
     const operation = closeUndo;
     if (!operation || reviewBusy || Date.now() >= operation.expiresAt) return;
     reviewBusy = true;
-    renderNeedsReviewMount();
+    renderReviewPanel();
     renderCloseUndo();
-    const { entries, createdSavedId, reviewTarget } = operation;
+    const { entries, createdSavedId, reviewTarget, until } = operation;
     try {
+      if (until) {
+        const undone = await undoReviewKeep(reviewTarget.url, until);
+        if (closeUndo === operation) {
+          closeUndo = null;
+          clearTimeout(closeUndoTimer);
+          showToast(undone ? 'Keep undone' : 'Keep setting already changed');
+        }
+        return;
+      }
       const missingByWindow = new Map();
       for (const entry of entries) {
         if (entry.restored) continue;
         const { windowId } = entry.tab;
         const missingBefore = missingByWindow.get(windowId) || 0;
         try {
-          await reopenTab(entry, missingBefore);
+          const restored = await reopenTab(entry, missingBefore);
+          if (reviewTarget) reviewTarget.id = restored.id;
         } catch (error) {
           missingByWindow.set(windowId, missingBefore + 1);
           console.warn('[tab-out] Could not reopen tab:', entry.tab.id, error);
@@ -244,7 +254,6 @@ const {
           const index = deferred.findIndex(item => item.id === createdSavedId && item.singleSave && !item.completed && !item.dismissed);
           if (index !== -1) deferred.splice(index, 1);
         });
-        if (reviewTarget) reviewTarget.createdSavedId = null;
       }
       if (closeUndo === operation) {
         closeUndo = null;
@@ -253,11 +262,11 @@ const {
       }
     } catch (error) {
       // Successful entries stay marked, even if the saved-list write needs retrying.
-      operation.message = 'Tab reopened. Could not remove saved copy. Retry Undo.';
+      operation.message = until ? 'Could not undo Keep. Retry Undo.' : 'Tab reopened. Could not remove saved copy. Retry Undo.';
       console.warn('[tab-out] Undo failed:', error);
     } finally {
       reviewBusy = false;
-      if (closeUndo === operation && Date.now() >= operation.expiresAt) {
+      if (!until && closeUndo === operation && Date.now() >= operation.expiresAt) {
         showToast(entries.every(entry => entry.restored) ? 'Tab reopened. Saved copy kept.' : 'Some tabs are still closed.');
       }
       renderCloseUndo();
@@ -488,7 +497,7 @@ const {
   }
 
   return {
-    closeDuplicateReview, setCloseUndo, renderCloseUndo, syncDuplicateReview, handleTabAction,
+    closeDuplicateReview, setCloseUndo, setKeepUndo, renderCloseUndo, syncDuplicateReview, handleTabAction,
     handleCleanupClick
   };
 })();
