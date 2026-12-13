@@ -37,7 +37,7 @@ A point-in-time reading of device-wide physical memory from `chrome.system.memor
 _Avoid_: Chrome memory, browser memory, tab memory
 
 **Tab Search**:
-A local search over every open Tab's title, URL, and domain, independent of how its domain group is currently displayed. Its query is split into case-insensitive terms and every term must occur in the Tab metadata; it does not read or index page-body text.
+A local search over titles, URLs, and domains in the selected filter, including rows in collapsed groups. Every space-separated term must occur in the metadata, ignoring case. Search never reads page-body text. Rank exact titles first, then the number of distinct terms in the title and then the domain. For equally relevant open tabs, prefer the most recently visited. Use Chrome’s lastAccessed and switches observed on this dashboard since its last snapshot. Unknown times sort last. Keep source order for equal times and for ties in Saved or Archive. Saved groups follow their best match. Highlight visible matches in place. Path previews exclude credentials, query strings and fragments.
 _Avoid_: full-text search, webpage content search, history search
 
 **Search Result Mode**:
@@ -45,15 +45,15 @@ The temporary Open Tabs view shown for a non-empty Tab Search query. It presents
 _Avoid_: expanded groups, filtered domain cards
 
 **Tab Search Shortcut**:
-The `⌘K` / `Ctrl+K` keyboard command that moves focus to Tab Search when the user is not already entering text.
+The `⌘K` / `Ctrl+K` keyboard command focuses Tab Search and selects the existing query. It leaves other text fields and open dialogs alone.
 _Avoid_: global Chrome shortcut, browser command
 
-**Needs Review**:
-A compact, local queue of up to six domain or custom groups that contain tabs not activated for at least seven days. It helps users review stale work, not identify memory-heavy tabs or trigger automatic cleanup.
+**Review**:
+A dedicated filter between All tabs and Duplicates. Its count covers eligible extra copies and inactive tabs. All suggestions, Extra copies and Inactive tabs share a flat searchable list.
 _Avoid_: automatic sleep recommendation, high-memory alert, stale domain
 
 **Review Candidate**:
-An individual tab with a valid `lastAccessed` time at least seven days old that is not active, pinned, or audible. Candidates are displayed within their domain group and may already be sleeping.
+An extra copy of an exact URL or an individual tab last accessed at least seven days ago. Homepages, active, pinned, audible and navigating tabs are excluded from suggestions. Sleeping tabs can qualify.
 _Avoid_: inactive group, safe-to-close tab, unimportant tab
 
 ## Product Decisions
@@ -61,21 +61,29 @@ _Avoid_: inactive group, safe-to-close tab, unimportant tab
 - Tab Out is a cleanup tool, not a per-tab memory profiler. Stable Chrome extension APIs do not provide reliable per-tab memory MB values.
 - Exact per-tab memory investigation should be directed to Chrome Task Manager (Chrome menu > More tools > Task manager, then sort by Memory footprint), not represented as extension data. `Shift+Esc` is not a reliable shortcut on every platform, including macOS setups.
 - A pure Chrome extension cannot programmatically open Chrome's native Task Manager. Do not add a button that implies one-click launch; Chrome extension commands can only trigger extension-owned actions.
-- Tab Search searches the title, URL, and domain of every currently open Tab using case-insensitive term matching: every space-separated query term must occur in the Tab metadata, but terms need not be adjacent. A non-empty query shows matching Tabs in Search Result Mode; it never reads webpage body content.
-- Tab Search is always visible in the Open Tabs area and can be focused with `⌘K` / `Ctrl+K`. Search results keep each Tab's focus, save, and close actions, but v1 does not add keyboard result navigation.
-- Needs Review is available only when Chrome supplies `lastAccessed`. It groups individual Review Candidates by domain or configured custom group, excludes Homepages, and ranks groups by their oldest candidate.
-- Needs Review starts collapsed to a one-line local summary. `Review` expands candidates inline, with one group open at a time. Each actual tab has its own row, including same-URL copies, and actions target its tab ID. Clicking a row title switches to that exact tab.
-- A page captures up to six review groups once, after its initial tab and snooze fetch. Membership and order stay stable across search, collapse, and subsequent dashboard renders. Completed groups remain visible; no new groups or rows replace them until the user refreshes or opens a new Tab Out page. Sleeping a tab does not count as reviewing it.
-- Each Review row offers `Close`, `Save & close`, and `Keep 30d`. Successful actions remove the affected rows. Keep leaves tabs open and persists a 30-day snooze for the exact URL, hiding all its copies. A completed group stays expanded until the user chooses another group.
+- While visible, the dashboard coalesces Chrome tab events into a shared snapshot for the tab grid, counts, duplicate review and Now playing. Pause event-driven reads while hidden and reconcile on return. Ignore stale responses and retain the last good snapshot on query failure.
+- Live updates preserve the current filter, search text, selected tab ID when still present, expanded cards and scrolling. They update Review from the same snapshot, preserve Saved edits, and never write to storage or trigger cleanup.
+- All tabs groups identical URLs into one row and counts every copy. Show six distinct URLs per card by default. Preserve group order and expansion across searches and filter changes in the same dashboard.
+- The copy count on a grouped row toggles individual copies in place. Each copy shows its window and position. Focus, save, close and middle-click actions on these rows target the specific tab ID. Middle-click ignores the count badge and action buttons.
+- Duplicates counts every tab sharing a URL. Extra copies in Review counts only eligible surplus tabs. Duplicates and Sleeping show individual tabs so that focus, save, and close always target the selected copy.
+- Saved counts active saved items only. Show its searchable archive when the main search is clear.
+- Hover or focus a tab title to preview the original title and URL without credentials, query strings or fragments. This also applies to Review, Saved and Archive.
+- Focus header search with `⌘K` / `Ctrl+K`. Switching filters keeps the query. Pressing `Esc` in the search box clears the query and returns to the selected filter. Open tab results use a flat list. Saved results stay grouped by domain.
+- With a query in the focused search box, select the first match by default. Arrow keys cycle through matches, and Enter switches to the selected tab by ID or opens its Saved link. Ignore these shortcuts during text composition.
+- Review keeps the main dashboard clear. Its default list puts extra copies first, followed by single tabs with a valid Chrome lastAccessed at least seven days old, oldest first. The badge and segment counts are independent of search text. Search stays within the active segment.
+- Cards, Duplicates and Review share the same rules. Exclude navigating copies from cleanup. Keep every active, pinned and audible tab. Count only eligible targets on cleanup buttons and recheck them before closing. For each repeated URL, retain an active tab first, then a protected tab, then the most recently visited copy. Break ties in browser order. Never offer the retained copy as inactive while copies exist. Extra copy compares window and tab positions and shows a sanitized URL. Close copy rechecks both IDs and the exact URL under the duplicate cleanup lock before removing only the selected tab.
+- Inactive rows offer Close and Save & close. Every suggestion supports Keep for 30 days, which leaves all tabs open and snoozes the exact URL across dashboards. Undo Keep removes only the matching snooze. Each action targets one row. No automatic cleanup or multi-select.
 - Save & close persists first and closes only on success. It reuses an active, non-dismissed Saved for Later record for the same URL; archived records remain unchanged. Failed saves never close a tab, and failed closes retain the saved record with a retry message. Close actions recheck tab identity and active/pinned/audible protection before execution.
-- Review Undo covers only the most recent successful Close or Save & close, for 10 seconds. It reopens the URL in the original window and position without activating it; if that window no longer exists, it uses the current Tab Out window. It restores the review row in its original position. Undo removes only a saved record newly created by the undone action and preserves pre-existing records. It does not restore page runtime or unsaved form state, and does not require the sessions permission.
+- Undo covers each successful tab close, Save & close, Keep, or duplicate cleanup for 10 seconds from that action. Undo the newest first, without extending earlier deadlines. History lives only in the current dashboard. A batch counts as one action. Reopen URLs in the background in the original window and index order, preserving pinned status. A missing window falls back to the dashboard window only in the same browsing mode. Review recomputes suggestions from the reopened tabs and current visit times. Page runtime and unsaved form state cannot be recovered.
+- Undo removes a new save only if it has not since been reused, archived or dismissed. Preserve pre-existing records. If restoring a batch or updating storage fails, retry only unfinished work within the original time limit.
 - Review actions run one at a time to prevent duplicate submissions and keep Undo ordering predictable. Errors leave a retry path. Saved-list read/modify/write operations use an origin-wide Web Lock when available to avoid concurrent updates overwriting each other across Tab Out pages.
 - The primary cleanup action is sleeping tabs with `chrome.tabs.discard()`, not bulk closing tabs.
 - Bulk "Close all" actions should not be the main cleanup path.
-- Eligible sleep candidates exclude active, already discarded, non-auto-discardable, audible, and pinned tabs.
-- Sleep actions should use optimistic UI updates: immediately mark eligible tabs as Sleeping/Freed Feedback in Tab Out, then call `chrome.tabs.discard()` in the background. Do not add failure rollback unless the product explicitly needs it.
+- Show global and group sleep actions only in All tabs with no search query. Limit each action to the original eligible tabs still at the same URL and still eligible at execution time. Exclude active, already discarded, navigating, non-auto-discardable, audible, and pinned tabs.
+- Sleep actions should use optimistic UI updates: immediately mark eligible tabs as Sleeping/Freed Feedback in Tab Out, then call `chrome.tabs.discard()` in the background. On rejection or an unconfirmed discard, clear the pending state and row accent for that attempt, refresh the snapshot and allow manual retries. Report only confirmed successes.
 - Keep optimistic Sleeping state separate from Freed Feedback. Optimistic Sleeping prevents later tab fetches from reverting the current Tab Out page to Live; Freed Feedback is only the short-lived row accent.
-- After a Sleep action, refresh the System Memory Snapshot silently so the numbers update without showing the loading state or re-rendering unrelated dashboard sections.
+- Silently refresh system memory when Tab Out becomes visible and after the last discard in a Sleep batch. Keep manual refresh available. Do not poll.
+- Compare fresh system snapshots before and after Sleep. Show the signed change in available memory briefly with the confirmed tab count. Omit the change if either reading is missing or invalid. Other applications also affect this device-wide change.
 
 ## Tab State Color Model
 

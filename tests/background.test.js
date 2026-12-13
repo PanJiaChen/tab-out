@@ -30,7 +30,13 @@ async function loadBackgroundWithTabs(initialTabs) {
   };
 
   const source = await readFile(backgroundPath, 'utf8');
-  vm.runInNewContext(source, { chrome, console });
+  const scope = await readFile(new URL('tab-scope.js', backgroundPath), 'utf8');
+  const context = vm.createContext({ chrome, console, URL });
+  context.importScripts = path => {
+    expect(path).toBe('tab-scope.js');
+    vm.runInContext(scope, context);
+  };
+  vm.runInContext(source, context);
   await flushPromises();
 
   return {
@@ -47,6 +53,14 @@ function webTab(id) {
 }
 
 describe('background badge seam', () => {
+  test('counts duplicate tabs and local files but excludes pages without a usable group', async () => {
+    const urls = ['https://work.test/', 'https://work.test/', 'file:///tmp/local.html',
+      'chrome://newtab/', 'chrome-extension://id/index.html', 'about:blank', 'chrome-untrusted://new-tab-page/',
+      'data:text/plain,hello', '', undefined, 'bad url'];
+    const { chrome } = await loadBackgroundWithTabs(urls.map((url, id) => ({ id, url })));
+    expect(chrome.action.setBadgeText).toHaveBeenLastCalledWith({ text: '3' });
+  });
+
   test('shows the count and workload color for real web tabs only', async () => {
     const tabs = [
       ...Array.from({ length: 11 }, (_, index) => webTab(index + 1)),
