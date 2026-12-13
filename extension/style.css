@@ -1258,6 +1258,10 @@ html { scroll-padding-top: var(--head-height, 172px); }
   color: var(--status-active);
 }
 
+#undoCount { font-size: 12px; color: var(--warm-gray); white-space: nowrap; }
+#undoCount::before { content: '·'; margin-right: 8px; }
+.duplicate-protected { color: var(--secondary); font-size: 12px; }
+
 .review-undo-toast[hidden] { display: none; }
 .review-undo-toast.visible { pointer-events: auto; }
 .duplicate-review-dialog .review-undo-toast {

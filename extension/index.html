@@ -85,7 +85,7 @@
 
   <!-- ================================================================
        TAB OUT DUPES BANNER — appears when you have extra Tab Out tabs open
-       Hidden by default; app.js shows it when dupeTabOutCount > 1
+       Hidden by default; app.js shows it when there are eligible extra dashboards
        ================================================================ -->
   <div class="tab-cleanup-banner" id="tabOutDupeBanner" style="display:none">
     <div class="tab-cleanup-left">
@@ -95,7 +95,7 @@
         </svg>
       </div>
       <div class="tab-cleanup-text">
-        You have <strong id="tabOutDupeCount"></strong> Tab Out tabs open. Keep just this one?
+        <strong id="tabOutDupeCount"></strong> Tab Out tabs open
       </div>
     </div>
     <button class="tab-cleanup-btn" data-action="close-tabout-dupes">Close extras</button>
@@ -152,6 +152,7 @@
 
 <div class="toast review-undo-toast" id="reviewUndoToast" role="status" hidden>
   <span id="reviewUndoText"></span>
+  <span id="undoCount" hidden></span>
   <button id="reviewUndoButton" type="button" data-action="undo-close" title="Reopen closed tabs in the background within 10 seconds">Undo</button>
 </div>
 
@@ -175,11 +176,13 @@
 <!-- Main dashboard logic — loads last so the DOM is ready -->
 <script src="tab-scope.js"></script>
 <script src="presentation.js"></script>
+<script src="tab-policy.js"></script>
 <script src="tabs.js"></script>
 <script src="saved.js"></script>
 <script src="review.js"></script>
 <script src="search.js"></script>
 <script src="cards.js"></script>
+<script src="undo.js"></script>
 <script src="cleanup.js"></script>
 <script src="preview.js"></script>
 <script src="app.js"></script>

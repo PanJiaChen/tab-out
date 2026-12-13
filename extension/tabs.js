@@ -6,15 +6,15 @@ let domainGroups = [];
 const cardSlots = new Map();
 
 const {
-  fetchOpenTabs, getRealTabs, getDuplicateTabGroups, tabLocation, canFreeMemoryFromTab,
-  getFreeMemoryCandidates, getTabViews, groupTabs, focusTabById, focusTab, matchesCurrentUrl,
+  fetchOpenTabs, getRealTabs, tabLocation,
+  getFreeMemoryCandidates, getTabViews, groupTabs, focusTabById, focusTab,
   getLiveTab, sleepTabsOptimistically
 } = (() => {
   let tabQuerySequence = 0;
   let lastAppliedQuery = 0;
 
   const FREED_FEEDBACK_MS = 6000;
-  const optimisticSleepUrls = new Map();
+  const optimisticSleeps = new Map();
   const freedFeedbackUntilByTabId = new Map();
   let freedFeedbackTimer = null;
 
@@ -63,8 +63,8 @@ const {
   function reconcileSleepTracking(chromeTabs, now = Date.now()) {
     const tabIds = new Set(chromeTabs.map(tab => tab.id).filter(id => id != null));
 
-    for (const tabId of optimisticSleepUrls.keys()) {
-      if (!tabIds.has(tabId)) optimisticSleepUrls.delete(tabId);
+    for (const tabId of optimisticSleeps.keys()) {
+      if (!tabIds.has(tabId)) optimisticSleeps.delete(tabId);
     }
 
     for (const tabId of freedFeedbackUntilByTabId.keys()) {
@@ -76,12 +76,12 @@ const {
     for (const tab of chromeTabs) {
       if (tab.id == null) continue;
 
-      const expectedUrl = optimisticSleepUrls.get(tab.id);
+      const expectedUrl = optimisticSleeps.get(tab.id)?.url;
       if (tab.active || (expectedUrl && !matchesCurrentUrl(tab, expectedUrl))) {
-        optimisticSleepUrls.delete(tab.id);
+        optimisticSleeps.delete(tab.id);
         freedFeedbackUntilByTabId.delete(tab.id);
       } else if (tab.discarded) {
-        optimisticSleepUrls.delete(tab.id);
+        optimisticSleeps.delete(tab.id);
       }
     }
   }
@@ -106,19 +106,18 @@ const {
     lastAppliedQuery = request;
     const previous = openTabs;
     const now = Date.now();
-    const newtabUrl = chrome.runtime.getURL('index.html');
     reconcileSleepTracking(tabs, now);
     const windows = new Map();
     openTabs = tabs.map(tab => {
       if (!windows.has(tab.windowId)) windows.set(tab.windowId, windows.size + 1);
-      const discarded = Boolean(tab.discarded || optimisticSleepUrls.has(tab.id));
+      const discarded = Boolean(tab.discarded || optimisticSleeps.has(tab.id));
       return {
         ...tab,
         windowNumber: windows.get(tab.windowId),
         host: getTabHost(tab.url),
         discarded,
         freedByTabOut: discarded && hasFreedFeedback(tab.id, now),
-        isTabOut: tab.url === newtabUrl || tab.url === 'chrome://newtab/',
+        isTabOut: isTabOutUrl(tab.url),
       };
     });
     scheduleFreedFeedbackCleanup();
@@ -143,36 +142,9 @@ const {
     return openTabs.filter(tab => tab.host);
   }
 
-  function getDuplicateTabGroups(tabs) {
-    const tabsByUrl = new Map();
-    for (const tab of tabs || []) {
-      if (!tab.url) continue;
-      const matching = tabsByUrl.get(tab.url) || [];
-      matching.push(tab);
-      tabsByUrl.set(tab.url, matching);
-    }
-
-    return [...tabsByUrl.entries()]
-      .filter(([, matching]) => matching.length > 1)
-      .map(([url, matching]) => ({ url, tabs: matching }));
-  }
-
   function tabLocation(tab) {
     const position = Number.isInteger(tab.index) ? ` · Tab ${tab.index + 1}` : '';
     return `Window ${tab.windowNumber}${position}${tab.active ? ' · Active' : ''}`;
-  }
-
-  function canFreeMemoryFromTab(tab) {
-    return Boolean(
-      tab &&
-      tab.id != null &&
-      (!tab.pendingUrl || tab.pendingUrl === tab.url) &&
-      !tab.active &&
-      !tab.discarded &&
-      tab.autoDiscardable !== false &&
-      !tab.audible &&
-      !tab.pinned
-    );
   }
 
   function getFreeMemoryCandidates(tabs) {
@@ -187,7 +159,7 @@ const {
       review: getReviewTabs(),
       sleeping: open.filter(tab => tab.discarded),
       duplicates: duplicates.flatMap(group => group.tabs),
-      extraCopies: duplicates.reduce((total, group) => total + group.tabs.length - 1, 0),
+      extraCopies: countExtraCopies(duplicates),
       saved: getActiveSavedTabs(),
     };
   }
@@ -334,10 +306,6 @@ const {
     await focusTabById(match.id);
   }
 
-  function matchesCurrentUrl(tab, url) {
-    return tab?.url === url && (!tab.pendingUrl || tab.pendingUrl === url);
-  }
-
   async function getLiveTab(tabId, url) {
     if (!Number.isInteger(tabId) || tabId < 0 || !url) return null;
     try {
@@ -349,33 +317,50 @@ const {
     }
   }
 
+  function clearPendingSleep(candidate) {
+    const { id, url } = candidate;
+    // Never roll back a newer attempt or a discard already observed by Chrome.
+    if (optimisticSleeps.get(id) !== candidate) return;
+    optimisticSleeps.delete(id);
+    freedFeedbackUntilByTabId.delete(id);
+    // Restore the local row even if the subsequent browser query fails.
+    const current = openTabs.find(tab => tab.id === id && tab.url === url);
+    if (current) {
+      current.discarded = false;
+      current.freedByTabOut = false;
+    }
+  }
+
   async function discardTabsInBackground(candidates) {
     let changed = false;
     let slept = 0;
-    for (const { id, url } of candidates) {
-      // A later item in the queue may have changed while Chrome discarded earlier tabs.
+    for (const candidate of candidates) {
+      const { id, url } = candidate;
+      // Chrome may have activated or navigated this tab while earlier ones slept.
       const live = await getLiveTab(id, url);
-      if (!canFreeMemoryFromTab(live) || optimisticSleepUrls.get(id) !== url) {
-        if (optimisticSleepUrls.get(id) === url) {
-          optimisticSleepUrls.delete(id);
-          freedFeedbackUntilByTabId.delete(id);
-        }
+      if (!canFreeMemoryFromTab(live) || optimisticSleeps.get(id) !== candidate) {
+        clearPendingSleep(candidate);
         changed = true;
         continue;
       }
+      let sleeping;
       try {
-        const sleeping = await chrome.tabs.discard(id);
-        // Chrome can replace the tab during discard. Follow only the exact
-        // replacement it returned, never another open copy of the same URL.
-        if (sleeping?.id != null && sleeping.id !== id) {
-          changed = true;
-          if (!sleeping.discarded || !matchesCurrentUrl(sleeping, url)) continue;
-          const until = freedFeedbackUntilByTabId.get(id);
-          if (until) freedFeedbackUntilByTabId.set(sleeping.id, until);
-        }
-        if (sleeping?.discarded) slept++;
+        sleeping = await chrome.tabs.discard(id);
       } catch (err) {
         console.warn('[tab-out] Could not discard tab:', id, err);
+      }
+      if (!sleeping?.discarded || !matchesCurrentUrl(sleeping, url)) {
+        clearPendingSleep(candidate);
+        changed = true;
+        continue;
+      }
+      slept++;
+      // Follow only the replacement returned by Chrome, never a same-URL peer.
+      if (sleeping.id != null && sleeping.id !== id) {
+        const until = freedFeedbackUntilByTabId.get(id);
+        clearPendingSleep(candidate);
+        if (until) freedFeedbackUntilByTabId.set(sleeping.id, until);
+        changed = true;
       }
     }
     if (changed) {
@@ -390,7 +375,7 @@ const {
     const feedbackUntil = Date.now() + FREED_FEEDBACK_MS;
 
     for (const tab of candidates) {
-      optimisticSleepUrls.set(tab.id, tab.url);
+      optimisticSleeps.set(tab.id, tab);
       freedFeedbackUntilByTabId.set(tab.id, feedbackUntil);
       tab.discarded = true;
       tab.freedByTabOut = true;
@@ -404,8 +389,8 @@ const {
   }
 
   return {
-    fetchOpenTabs, getRealTabs, getDuplicateTabGroups, tabLocation, canFreeMemoryFromTab,
-    getFreeMemoryCandidates, getTabViews, groupTabs, focusTabById, focusTab, matchesCurrentUrl,
+    fetchOpenTabs, getRealTabs, tabLocation,
+    getFreeMemoryCandidates, getTabViews, groupTabs, focusTabById, focusTab,
     getLiveTab, sleepTabsOptimistically
   };
 })();

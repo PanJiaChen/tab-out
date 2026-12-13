@@ -144,8 +144,7 @@ function renderTabChanges() {
 /**
  * checkTabOutDupes()
  *
- * Counts how many Tab Out pages are open. If more than 1,
- * shows a banner offering to close the extras.
+ * Show the total dashboard count and offer to close only eligible extras.
  */
 function checkTabOutDupes() {
   const tabOutTabs = openTabs.filter(t => t.isTabOut);
@@ -153,7 +152,9 @@ function checkTabOutDupes() {
   const countEl = document.getElementById('tabOutDupeCount');
   if (!banner) return;
 
-  if (tabOutTabs.length > 1) {
+  const count = duplicatePlan(tabOutTabs).extras.length;
+  if (count) {
+    banner.querySelector('button').textContent = `Close ${count} extra${count === 1 ? '' : 's'}`;
     if (countEl) countEl.textContent = tabOutTabs.length;
     banner.style.display = 'flex';
   } else {

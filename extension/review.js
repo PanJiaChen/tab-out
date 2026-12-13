@@ -54,17 +54,8 @@ const {
     return navigator.locks ? navigator.locks.request('tab-out-review-snoozes', write) : write();
   }
 
-  function protectedTab(tab) {
-    return tab.active || tab.pinned || tab.audible;
-  }
-
   function inactive(tab, now) {
     return Number.isFinite(tab.lastAccessed) && tab.lastAccessed > 0 && now - tab.lastAccessed >= 7 * DAY;
-  }
-
-  function keeper(copies) {
-    return copies.find(tab => tab.active) || copies.find(protectedTab) ||
-      copies.reduce((best, tab) => (tab.lastAccessed || 0) > (best.lastAccessed || 0) ? tab : best);
   }
 
   // Derive both the badge and the list from the same open-tab snapshot. Never
@@ -77,21 +68,17 @@ const {
     const stale = [];
     for (const group of domainGroups) {
       if (group.domain === '__landing-pages__') continue;
-      const byUrl = new Map();
-      for (const tab of group.tabs) {
-        if (tab.id == null || !matchesCurrentUrl(tab, tab.url)) continue;
-        if (snoozes[tab.url] > now) {
-          expiresAt = Math.min(expiresAt, snoozes[tab.url]);
+      for (const [url, copies] of groupTabsByUrl(group.tabs)) {
+        if (snoozes[url] > now) {
+          expiresAt = Math.min(expiresAt, snoozes[url]);
           continue;
         }
-        if (!byUrl.has(tab.url)) byUrl.set(tab.url, []);
-        byUrl.get(tab.url).push(tab);
-      }
-      for (const copies of byUrl.values()) {
-        const keep = copies.length > 1 ? keeper(copies) : null;
-        for (const tab of copies) {
-          if (tab === keep || protectedTab(tab)) continue;
-          if (!keep && !inactive(tab, now)) {
+        const duplicate = copies.length > 1;
+        const { keep, extras: candidates } = duplicate
+          ? duplicatePlan(copies) : { keep: null, extras: copies };
+        for (const tab of candidates) {
+          if (!stableTab(tab) || protectedTab(tab)) continue;
+          if (!duplicate && !inactive(tab, now)) {
             if (tab.lastAccessed > 0) expiresAt = Math.min(expiresAt, tab.lastAccessed + 7 * DAY);
             continue;
           }
@@ -122,7 +109,7 @@ const {
     if (protectedTab(target)) throw new Error('This tab is now active, pinned, or playing audio.');
     const copies = tabs.filter(tab => matchesCurrentUrl(tab, item.url));
     if (item.keep) {
-      if (!copies.some(tab => tab.id === item.keep.id) || keeper(copies).id !== item.keep.id) {
+      if (duplicatePlan(copies).keep?.id !== item.keep.id) {
         throw new Error('The copy to keep has changed. Check the open copies again.');
       }
     } else if (copies.length !== 1 || !inactive(target, Date.now())) {
@@ -160,7 +147,7 @@ const {
         setKeepUndo({ id: item.id, url: item.url }, until);
       } else {
         const close = () => closeItem(item, action === 'review-save');
-        if (item.keep && navigator.locks) await navigator.locks.request('tab-out-dedup', close);
+        if (item.keep) await withDuplicateLock(close);
         else await close();
       }
       await renderStaticDashboard();

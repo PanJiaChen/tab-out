@@ -1,35 +1,24 @@
 'use strict';
 
 const {
-  closeDuplicateReview, setCloseUndo, setKeepUndo, renderCloseUndo, syncDuplicateReview, handleTabAction,
+  closeDuplicateReview, syncDuplicateReview, handleTabAction,
   handleCleanupClick
 } = (() => {
-  let closeUndo = null;
-  let closeUndoTimer = null;
-  const CLOSE_UNDO_MS = 10_000;
   const closingTabIds = new Set();
 
   // Validate the keep and close targets together, inside the lock shared by Tab Out pages.
   async function closeDuplicates(urls, selection = null) {
-    const displayed = new Map(openTabs.map(tab => [tab.id, tab.url]));
+    const preferences = selection ? duplicateReviewKeepTabIds : undefined;
+    const displayed = getDuplicateTabGroups(getRealTabs(), preferences)
+      .filter(group => urls.includes(group.url) && group.extras.length);
     const close = async () => {
-      const tabs = await chrome.tabs.query({});
+      const live = groupTabsByUrl(await chrome.tabs.query({}));
       const toClose = [];
-      for (const url of urls) {
-        const copies = tabs.filter(tab => displayed.get(tab.id) === url && matchesCurrentUrl(tab, url));
-        if (copies.length < 2) continue;
-        if (selection) {
-          const { keepId, closeId } = selection;
-          if (duplicateReviewKeepTabIds.get(url) !== keepId || keepId === closeId) continue;
-          const extra = copies.find(tab => tab.id === closeId);
-          if (extra && copies.some(tab => tab.id === keepId)) {
-            toClose.push(extra);
-          }
-        } else {
-          const keep = copies.find(tab => tab.active) || copies[0];
-          for (const tab of copies) {
-            if (tab.id !== keep.id) toClose.push(tab);
-          }
+      for (const group of displayed) {
+        if (selection && group.keep.id !== selection.keepId) continue;
+        const targets = recheckExtras(group, live.get(group.url) || [], preferences?.get(group.url));
+        for (const tab of targets) {
+          if (!selection || selection.closeId === tab.id) toClose.push(tab);
         }
       }
       if (!toClose.length) return false;
@@ -39,7 +28,7 @@ const {
     };
 
     try {
-      const closed = await (navigator.locks ? navigator.locks.request('tab-out-dedup', close) : close());
+      const closed = await withDuplicateLock(close);
       if (closed) {
         playCloseSound();
       } else {
@@ -82,31 +71,33 @@ const {
     if (!document.getElementById('duplicateReviewModal').hidden) renderDuplicateReview();
   }
 
+  function protectionLabel(tab) {
+    if (!stableTab(tab)) return 'Navigating · Keeping';
+    if (tab.pinned) return 'Pinned · Keeping';
+    if (tab.audible) return 'Playing audio · Keeping';
+    return 'Keeping';
+  }
+
   function renderDuplicateReview() {
     const modal = document.getElementById('duplicateReviewModal');
     const body = document.getElementById('duplicateReviewBody');
     if (!modal || !body) return;
 
-    const groups = getDuplicateTabGroups(getRealTabs());
+    const groups = getDuplicateTabGroups(getRealTabs(), duplicateReviewKeepTabIds)
+      .filter(group => group.extras.length);
     if (groups.length === 0) {
       closeDuplicateReview();
       return;
     }
 
-    const duplicateCount = groups.reduce((total, group) => total + group.tabs.length - 1, 0);
+    const duplicateCount = countExtraCopies(groups);
     const focused = document.activeElement;
     const focusedTab = focused.dataset.tabId;
     const scrollTop = body.scrollTop;
     const html = `
-      <p class="duplicate-review-summary"><strong>${duplicateCount} extra tab${duplicateCount !== 1 ? 's' : ''} to review</strong><span>Choose one tab to keep in each group, then close the extras yourself.</span></p>
+      <p class="duplicate-review-summary"><strong>${duplicateCount} extra tab${duplicateCount !== 1 ? 's' : ''} to review</strong><span>Active, pinned and audible tabs stay open.</span></p>
       <div class="duplicate-review-groups">
         ${groups.map(group => {
-          const previousKeepId = duplicateReviewKeepTabIds.get(group.url);
-          const keepTab = group.tabs.find(tab => tab.id === previousKeepId)
-            || group.tabs.find(tab => tab.active)
-            || group.tabs[0];
-          duplicateReviewKeepTabIds.set(group.url, keepTab.id);
-
           const title = cleanTitle(smartTitle(group.tabs[0].title, group.url));
           return `
             <section class="duplicate-review-group">
@@ -117,19 +108,22 @@ const {
               <div class="duplicate-review-url">${escapeHtml(group.url)}</div>
               <div class="duplicate-review-tabs">
                 ${group.tabs.map(tab => {
-                  const isKeep = tab.id === keepTab.id;
+                  const isKeep = tab.id === group.keep.id;
+                  const locked = !stableTab(tab) || protectedTab(tab);
+                  const canChoose = !locked && !protectedTab(group.keep);
                   const tabTitle = cleanTitle(smartTitle(tab.title, tab.url));
                   const safeTabId = escapeHtml(tab.id);
                   const safeUrl = escapeHtml(encodeURIComponent(group.url));
                   return `
-                    <div class="duplicate-review-tab ${isKeep ? 'is-keep' : ''}">
+                    <div class="duplicate-review-tab ${isKeep || locked ? 'is-keep' : ''}">
                       <div class="duplicate-review-tab-copy">
                         <strong>${escapeHtml(tabTitle)}</strong>
                         <span>${tabLocation(tab)}</span>
                       </div>
                       <div class="duplicate-review-tab-actions">
-                        <button class="action-btn ${isKeep ? 'primary' : ''}" data-action="keep-duplicate-tab" data-tab-id="${safeTabId}" data-duplicate-url="${safeUrl}" aria-pressed="${isKeep}" aria-label="Keep tab: ${escapeHtml(tabTitle)}">${isKeep ? 'Keeping' : 'Keep this'}</button>
-                        ${isKeep ? '' : `<button class="action-btn danger" data-action="close-duplicate-tab" data-tab-id="${safeTabId}" data-duplicate-url="${safeUrl}" aria-label="Close duplicate tab: ${escapeHtml(tabTitle)}">Close</button>`}
+                        ${locked ? `<span class="duplicate-protected">${protectionLabel(tab)}</span>` : ''}
+                        ${canChoose ? `<button class="action-btn ${isKeep ? 'primary' : ''}" data-action="keep-duplicate-tab" data-tab-id="${safeTabId}" data-duplicate-url="${safeUrl}" aria-pressed="${isKeep}" aria-label="Keep tab: ${escapeHtml(tabTitle)}">${isKeep ? 'Keeping' : 'Keep this'}</button>` : ''}
+                        ${isKeep || locked ? '' : `<button class="action-btn danger" data-action="close-duplicate-tab" data-keep-id="${group.keep.id}" data-tab-id="${safeTabId}" data-duplicate-url="${safeUrl}" aria-label="Close duplicate tab: ${escapeHtml(tabTitle)}">Close</button>`}
                       </div>
                     </div>`;
                 }).join('')}
@@ -153,155 +147,36 @@ const {
   async function openDuplicateReview() {
     if (await fetchOpenTabs()) renderOpenTabsView();
     if (activeFilter !== 'duplicates' || getTabSearchQuery()) return;
-    if (getDuplicateTabGroups(getRealTabs()).length === 0) {
+    if (!countExtraCopies(getDuplicateTabGroups(getRealTabs()))) {
       renderOpenTabsSectionCount();
-      showToast('No duplicates found');
+      showToast('No eligible duplicates to close');
       return;
     }
     renderDuplicateReview();
   }
 
-  // One successful action (including a whole duplicate cleanup) owns the 10s Undo.
-  function setCloseUndo(tabs, message, { createdSavedId, reviewTarget } = {}) {
-    const entries = tabs.map(tab => ({ tab, restored: false }));
-    // Restore lower indices first so later insertions do not shift them.
-    entries.sort((a, b) => a.tab.windowId - b.tab.windowId || a.tab.index - b.tab.index);
-    setUndo({ entries, message, createdSavedId, reviewTarget });
-  }
-
-  function setKeepUndo(reviewTarget, until) {
-    setUndo({ message: 'Kept open · Hidden for 30 days', reviewTarget, until });
-  }
-
-  function setUndo(operation) {
-    clearTimeout(closeUndoTimer);
-    closeUndo = { ...operation, expiresAt: Date.now() + CLOSE_UNDO_MS };
-    closeUndoTimer = setTimeout(renderCloseUndo, CLOSE_UNDO_MS);
-    document.getElementById('toast').classList.remove('visible');
-    renderCloseUndo();
-  }
-
-  function renderCloseUndo() {
-    const toast = document.getElementById('reviewUndoToast');
-    if (closeUndo && !reviewBusy && Date.now() >= closeUndo.expiresAt) closeUndo = null;
-    toast.hidden = !closeUndo;
-    toast.classList.toggle('visible', Boolean(closeUndo));
-    if (!closeUndo) return;
-    document.getElementById('reviewUndoText').textContent = closeUndo.message;
-    const button = document.getElementById('reviewUndoButton');
-    button.disabled = reviewBusy;
-    button.title = closeUndo.until ? 'Show this URL in Review again' : 'Reopen closed tabs in the background within 10 seconds';
-  }
-
-  async function reopenTab(entry, missingBefore) {
-    const { tab } = entry;
-    const destination = { url: tab.url, active: false };
-    if (tab.pinned) destination.pinned = true;
-    try {
-      await chrome.windows.get(tab.windowId);
-      destination.windowId = tab.windowId;
-      if (Number.isInteger(tab.index)) destination.index = Math.max(0, tab.index - missingBefore);
-    } catch {
-      const fallback = await chrome.windows.getCurrent();
-      if (Boolean(tab.incognito) !== Boolean(fallback.incognito)) {
-        throw new Error('Cannot reopen a tab across private and regular windows.');
-      }
-      destination.windowId = fallback.id;
-    }
-    const restored = await chrome.tabs.create(destination);
-    entry.restored = true;
-    return restored;
-  }
-
-  async function undoClose() {
-    const operation = closeUndo;
-    if (!operation || reviewBusy || Date.now() >= operation.expiresAt) return;
-    reviewBusy = true;
-    renderReviewPanel();
-    renderCloseUndo();
-    const { entries, createdSavedId, reviewTarget, until } = operation;
-    try {
-      if (until) {
-        const undone = await undoReviewKeep(reviewTarget.url, until);
-        if (closeUndo === operation) {
-          closeUndo = null;
-          clearTimeout(closeUndoTimer);
-          showToast(undone ? 'Keep undone' : 'Keep setting already changed');
-        }
-        return;
-      }
-      const missingByWindow = new Map();
-      for (const entry of entries) {
-        if (entry.restored) continue;
-        const { windowId } = entry.tab;
-        const missingBefore = missingByWindow.get(windowId) || 0;
-        try {
-          const restored = await reopenTab(entry, missingBefore);
-          if (reviewTarget) reviewTarget.id = restored.id;
-        } catch (error) {
-          missingByWindow.set(windowId, missingBefore + 1);
-          console.warn('[tab-out] Could not reopen tab:', entry.tab.id, error);
-        }
-      }
-      const remaining = entries.filter(entry => !entry.restored).length;
-      if (remaining) {
-        operation.message = remaining === 1 ? 'Could not reopen one tab. Retry Undo.' : `${remaining} tabs still closed. Retry Undo.`;
-        return;
-      }
-      if (createdSavedId) {
-        await updateSavedTabs(deferred => {
-          // A later archive or dismissal is an independent user action.
-          const index = deferred.findIndex(item => item.id === createdSavedId && item.singleSave && !item.completed && !item.dismissed);
-          if (index !== -1) deferred.splice(index, 1);
-        });
-      }
-      if (closeUndo === operation) {
-        closeUndo = null;
-        clearTimeout(closeUndoTimer);
-        showToast(entries.length === 1 ? 'Tab reopened' : `${entries.length} tabs reopened`);
-      }
-    } catch (error) {
-      // Successful entries stay marked, even if the saved-list write needs retrying.
-      operation.message = until ? 'Could not undo Keep. Retry Undo.' : 'Tab reopened. Could not remove saved copy. Retry Undo.';
-      console.warn('[tab-out] Undo failed:', error);
-    } finally {
-      reviewBusy = false;
-      if (!until && closeUndo === operation && Date.now() >= operation.expiresAt) {
-        showToast(entries.every(entry => entry.restored) ? 'Tab reopened. Saved copy kept.' : 'Some tabs are still closed.');
-      }
-      renderCloseUndo();
-      await renderStaticDashboard();
-      if (!document.getElementById('duplicateReviewModal').hidden) renderDuplicateReview();
-      else if (reviewTarget) focusReviewAfterAction(reviewTarget);
-    }
-  }
-
-  /**
-   * closeTabOutDupes()
-   *
-   * Closes all duplicate Tab Out new-tab pages except the current one.
-   */
+  // Chrome can expose dashboard copies under either new-tab URL.
   async function closeTabOutDupes() {
-    const extensionId = chrome.runtime.id;
-    const newtabUrl = `chrome-extension://${extensionId}/index.html`;
-
-    const allTabs = await chrome.tabs.query({});
-    const currentWindow = await chrome.windows.getCurrent();
-    const tabOutTabs = allTabs.filter(t =>
-      t.url === newtabUrl || t.url === 'chrome://newtab/'
-    );
-
-    if (tabOutTabs.length <= 1) return;
-
-    // Keep the active Tab Out tab in the CURRENT window — that's the one the
-    // user is looking at right now. Falls back to any active one, then the first.
-    const keep =
-      tabOutTabs.find(t => t.active && t.windowId === currentWindow.id) ||
-      tabOutTabs.find(t => t.active) ||
-      tabOutTabs[0];
-    const toClose = tabOutTabs.filter(t => t.id !== keep.id).map(t => t.id);
-    if (toClose.length > 0) await chrome.tabs.remove(toClose);
-    if (await fetchOpenTabs()) renderOpenTabsView();
+    const displayed = duplicatePlan(openTabs.filter(tab => tab.isTabOut));
+    const close = async () => {
+      const tabs = await chrome.tabs.query({});
+      const targets = recheckExtras(displayed, tabs.filter(tab => isTabOutUrl(tab.url)));
+      if (!targets.length) {
+        showToast('Tabs changed. No extra tabs closed.');
+        return;
+      }
+      await chrome.tabs.remove(targets.map(tab => tab.id));
+      playCloseSound();
+      setCloseUndo(targets, targets.length === 1 ? 'Extra tab closed' : `${targets.length} extra tabs closed`);
+    };
+    try {
+      await withDuplicateLock(close);
+    } catch {
+      showToast('Could not close extra tabs');
+    }
+    await fetchOpenTabs();
+    renderOpenTabsView();
+    checkTabOutDupes();
   }
 
   async function handleTabAction(action, chip) {
@@ -405,14 +280,6 @@ const {
     // ---- Close duplicate Tab Out tabs ----
     if (action === 'close-tabout-dupes') {
       await closeTabOutDupes();
-      playCloseSound();
-      const banner = document.getElementById('tabOutDupeBanner');
-      if (banner) {
-        banner.style.transition = 'opacity 0.4s';
-        banner.style.opacity = '0';
-        setTimeout(() => { banner.style.display = 'none'; banner.style.opacity = '1'; }, 400);
-      }
-      showToast('Closed extra Tab Out tabs');
       return;
     }
 
@@ -442,7 +309,7 @@ const {
     if (action === 'close-duplicate-tab') {
       const url = decodeURIComponent(actionEl.dataset.duplicateUrl || '');
       const closeId = Number(actionEl.dataset.tabId);
-      const keepId = duplicateReviewKeepTabIds.get(url);
+      const keepId = Number(actionEl.dataset.keepId);
       if (!url || !Number.isInteger(closeId) || !Number.isInteger(keepId) || closeId === keepId) return;
       await closeDuplicates([url], { keepId, closeId });
       return;
@@ -478,7 +345,9 @@ const {
         update('No tabs were put to sleep');
         return;
       }
-      const message = `${slept} tab${slept === 1 ? '' : 's'} put to sleep`;
+      const skipped = count - slept;
+      const message = `${slept} tab${slept === 1 ? '' : 's'} put to sleep` +
+        (skipped ? ` · ${skipped} skipped` : '');
       update(message);
       const change = await refreshSystemMemoryAfterSleep(before);
       if (change) update(`${message} · ${change}`);
@@ -497,7 +366,7 @@ const {
   }
 
   return {
-    closeDuplicateReview, setCloseUndo, setKeepUndo, renderCloseUndo, syncDuplicateReview, handleTabAction,
+    closeDuplicateReview, syncDuplicateReview, handleTabAction,
     handleCleanupClick
   };
 })();

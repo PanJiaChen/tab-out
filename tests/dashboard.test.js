@@ -240,7 +240,7 @@ describe('system memory feedback', () => {
     await flushAsyncWork();
     await vi.advanceTimersByTimeAsync(500);
     expect(read).toHaveBeenCalledTimes(2);
-    expect(toast(document)).toBe('1 tab put to sleep · Available unchanged');
+    expect(toast(document)).toBe('1 tab put to sleep · 1 skipped · Available unchanged');
   });
 
   test('keeps Sleep working without the system memory API', async () => {
@@ -1274,7 +1274,7 @@ describe('new tab dashboard seam', () => {
     const { audioContext, chrome, document } = await loadDashboard({
       tabs: [
         tab({ id: 1, url: 'https://alpha.test/article', title: 'Alpha article' }),
-        tab({ id: 2, url: 'https://alpha.test/article', title: 'Alpha article', active: true }),
+        tab({ id: 2, url: 'https://alpha.test/article', title: 'Alpha article', lastAccessed: Date.now() }),
         tab({ id: 3, url: 'https://beta.test/research', title: 'Beta research' }),
         tab({ id: 4, url: 'https://beta.test/research', title: 'Beta research' }),
         tab({ id: 5, url: 'https://beta.test/research', title: 'Beta research' }),
@@ -1862,14 +1862,16 @@ describe('dashboard close and Undo', () => {
     expect(document.getElementById('reviewUndoToast').hidden).toBe(true);
   });
 
-  test('ordinary close replaces the last Undo and restores the live position and pin state', async () => {
+  test('ordinary closes expire independently and Undo restores the live position and pin state', async () => {
     vi.useFakeTimers();
     const { chrome, document, setTabs } = await loadDashboard({ tabs: [a, b] });
     await clickAction(document, 'close-single-tab');
     vi.advanceTimersByTime(9500);
     setTabs([{ ...b, index: 0, pinned: true }]);
     await clickAction(document, 'close-single-tab');
+    expect(document.getElementById('undoCount').hidden).toBe(false);
     vi.advanceTimersByTime(600);
+    expect(document.getElementById('undoCount').hidden).toBe(true);
     await clickAction(document, 'undo-close');
     expect(chrome.tabs.create).toHaveBeenCalledExactlyOnceWith({ url: b.url, windowId: 5, index: 0, active: false, pinned: true });
     await clickAction(document, 'close-single-tab');
@@ -2172,7 +2174,7 @@ describe('Review actions', () => {
     expect(storage.deferred).toEqual([existing]);
   });
 
-  test('retains only the last successful close for ten seconds and falls back when its window is gone', async () => {
+  test('expires an earlier close before the next and falls back when its window is gone', async () => {
     vi.useFakeTimers({ now: reviewNow });
     const { document, chrome } = await loadDashboard({ tabs: [staleTab(1), staleTab(2, { windowId: 2 })] });
     openReview(document);
@@ -2305,5 +2307,153 @@ describe('Saved for Later titles', () => {
     openReview(document);
     await actOnReview(document, page.id, 'Save & close');
     expect(storage.deferred).toMatchObject([{ url: page.url, title: page.url }]);
+  });
+});
+
+describe('cleanup protection and recovery', () => {
+  const url = 'https://notes.test/report';
+  const first = tab({ id: 1, url, lastAccessed: 100 });
+  const second = tab({ id: 2, url, lastAccessed: 200 });
+  const other = tab({ id: 3, url: 'https://notes.test/other' });
+  const clean = '[data-action="dedup-keep-one"]';
+  const review = '[data-action="dedup-all-keep-one"]';
+  const sleep = '[data-action="free-memory-domain"]';
+  const click = async (document, selector) => {
+    fireEvent.click(document.querySelector(selector));
+    await flushAsyncWork();
+  };
+
+  test.each(['active', 'pinned', 'audible'])('keeps a %s copy in another window even when older', async flag => {
+    const { chrome, document } = await loadDashboard({ tabs: [{ ...first, windowId: 2, [flag]: true }, second] });
+    await click(document, clean);
+    expect(chrome.tabs.remove).toHaveBeenCalledExactlyOnceWith([2]);
+  });
+
+  test('keeps all protected copies and counts only eligible targets in every view', async () => {
+    const { chrome, document } = await loadDashboard({ tabs: [
+      { ...first, active: true }, { ...second, pinned: true }, { ...first, id: 3, audible: true },
+      { ...first, id: 4, pendingUrl: other.url }, { ...first, id: 5 },
+    ] });
+    expect(document.querySelector(clean).textContent.trim()).toBe('1');
+    expect(document.querySelector('[data-filter="review"] .num').textContent).toBe('1');
+    await click(document, '[data-filter="duplicates"]');
+    expect(document.querySelector(review).title).toMatch(/^1 extra tab /);
+    await click(document, review);
+    expect(document.querySelectorAll('.duplicate-protected')).toHaveLength(4);
+    expect(document.querySelectorAll('[data-action="keep-duplicate-tab"]')).toHaveLength(0);
+    await click(document, '[data-action="close-duplicate-tab"]');
+    expect(chrome.tabs.remove).toHaveBeenCalledExactlyOnceWith(5);
+    expect(document.querySelector('[data-filter="duplicates"] .num').textContent).toBe('4');
+    expect(document.querySelector(review)).toBeNull();
+    await click(document, '[data-filter="open"]');
+    expect(document.querySelector(clean)).toBeNull();
+  });
+
+  test('keeps the most recently visited copy and does not close a newcomer', async () => {
+    const { chrome, document, setTabs } = await loadDashboard({ tabs: [first, second] });
+    setTabs([first, second, { ...first, id: 4 }]);
+    await click(document, clean);
+    expect(chrome.tabs.remove).toHaveBeenCalledExactlyOnceWith([1]);
+  });
+
+  test.each(['active', 'pinned', 'audible'])('skips a newly %s target at click time', async flag => {
+    const { chrome, document, setTabs } = await loadDashboard({ tabs: [first, second] });
+    setTabs([{ ...first, [flag]: true }, second]);
+    await click(document, clean);
+    expect(chrome.tabs.remove).not.toHaveBeenCalled();
+  });
+
+  test('does not close a dialog target after the keeper starts navigating', async () => {
+    const { chrome, document, setTabs } = await loadDashboard({ tabs: [first, second] });
+    await click(document, '[data-filter="duplicates"]');
+    await click(document, review);
+    setTabs([first, { ...second, pendingUrl: other.url }]);
+    await click(document, '[data-action="close-duplicate-tab"]');
+    expect(chrome.tabs.remove).not.toHaveBeenCalled();
+    expect(document.querySelector('#duplicateReviewModal').hidden).toBe(true);
+  });
+
+  test('protects other active dashboards and rechecks extras before closing', async () => {
+    const tabs = [tab({ id: 1, url: extensionUrl, active: true }),
+      tab({ id: 2, windowId: 2, url: extensionUrl, active: true }),
+      tab({ id: 3, url: 'chrome://newtab/' }), tab({ id: 4, url: extensionUrl })];
+    const { chrome, document, setTabs } = await loadDashboard({ tabs });
+    setTabs(tabs.map(t => t.id === 3 ? { ...t, pinned: true } : t));
+    await click(document, '[data-action="close-tabout-dupes"]');
+    expect(chrome.tabs.remove).toHaveBeenCalledExactlyOnceWith([4]);
+    expect(document.querySelector('#tabOutDupeBanner').style.display).toBe('none');
+    await click(document, '#reviewUndoButton');
+    expect(chrome.tabs.create).toHaveBeenCalledWith(expect.objectContaining({ url: extensionUrl, active: false }));
+  });
+
+  test('keeps dashboard cleanup available after a failed close without reporting success', async () => {
+    vi.useFakeTimers();
+    const { chrome, document, audioContext } = await loadDashboard({ tabs: [
+      tab({ id: 1, url: extensionUrl, active: true }), tab({ id: 2, url: extensionUrl }),
+    ] });
+    chrome.tabs.remove.mockRejectedValueOnce(new Error('Rejected'));
+    await click(document, '[data-action="close-tabout-dupes"]');
+    vi.advanceTimersByTime(500);
+    expect(document.querySelector('#tabOutDupeBanner').style.display).toBe('flex');
+    expect(document.querySelector('#toastText').textContent).toBe('Could not close extra tabs');
+    expect(audioContext).not.toHaveBeenCalled();
+    expect(document.querySelector('#reviewUndoToast').hidden).toBe(true);
+  });
+
+  test.each(['reject', 'empty', 'unchanged', 'navigated'])('retries only unconfirmed sleep requests (%s)', async reason => {
+    const { chrome, document } = await loadDashboard({ tabs: [first, other] });
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    if (reason === 'reject') chrome.tabs.discard.mockRejectedValueOnce(new Error('Not allowed'));
+    else chrome.tabs.discard.mockResolvedValueOnce({
+      empty: undefined, unchanged: first, navigated: { ...first, url: other.url, discarded: true },
+    }[reason]);
+    await click(document, sleep);
+    expect(document.querySelector('[data-filter="sleeping"] .num').textContent).toBe('1');
+    expect(document.querySelector('[data-tab-id="1"]').classList.contains('is-sleeping-tab')).toBe(false);
+    expect(document.querySelector('#toast').textContent).toContain('1 tab put to sleep · 1 skipped');
+    await click(document, sleep);
+    expect(chrome.tabs.discard.mock.calls).toEqual([[1], [3], [1]]);
+    expect(document.querySelector('[data-filter="sleeping"] .num').textContent).toBe('2');
+  });
+
+  test('clears sleep feedback even if the follow-up query also fails', async () => {
+    const { chrome, document } = await loadDashboard({ tabs: [first] });
+    chrome.tabs.discard.mockImplementationOnce(async () => {
+      chrome.tabs.query.mockRejectedValueOnce(new Error('Cannot refresh'));
+      return undefined;
+    });
+    await click(document, sleep);
+    expect(document.querySelector('[data-filter="sleeping"] .num').textContent).toBe('0');
+    expect(document.querySelector('#toast').textContent).toContain('No tabs were put to sleep');
+    await click(document, sleep);
+    expect(chrome.tabs.discard).toHaveBeenCalledTimes(2);
+  });
+
+  test('undoes a close and then a whole batch in reverse order', async () => {
+    vi.useFakeTimers();
+    const { chrome, document } = await loadDashboard({ tabs: [first, second, other, { ...first, id: 4 }] });
+    await click(document, clean);
+    vi.advanceTimersByTime(9000);
+    await click(document, '[data-tab-id="3"] .chip-close');
+    expect(document.querySelector('#undoCount').textContent).toBe('2 actions');
+    await click(document, '#reviewUndoButton');
+    expect(document.querySelector('#reviewUndoText').textContent).toBe('2 duplicates closed');
+    expect(document.querySelector('#undoCount').hidden).toBe(true);
+    await click(document, '#reviewUndoButton');
+    expect(chrome.tabs.create.mock.calls.map(([options]) => options.url)).toEqual([other.url, url, url]);
+    expect(document.querySelector('#reviewUndoToast').hidden).toBe(true);
+  });
+
+  test('keeps separate Undo records for Keep and Save & close', async () => {
+    vi.useFakeTimers({ now: reviewNow });
+    const { document, storage } = await loadDashboard({ tabs: [staleTab(1), staleTab(2)] });
+    openReview(document);
+    await actOnReview(document, 1, 'Keep for 30 days');
+    await actOnReview(document, 2, 'Save & close');
+    await click(document, '#reviewUndoButton');
+    expect(storage.deferred).toEqual([]);
+    expect(storage.reviewSnoozesByUrl[staleTab(1).url]).toBeTruthy();
+    await click(document, '#reviewUndoButton');
+    expect(storage.reviewSnoozesByUrl).toEqual({});
   });
 });

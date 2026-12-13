@@ -27,12 +27,12 @@ The agent will walk you through it. Takes about 1 minute.
 - **See all your tabs at a glance** on a clean grid, grouped by domain. Changes in other windows appear automatically while the dashboard is visible. Switching back refreshes the list.
 - **Find a tab** with `⌘K` / `Ctrl+K`. Type words from a title or URL. Exact titles come first, followed by partial titles, domains and URLs. Recently visited tabs come first among equally relevant matches. Matching text is highlighted. Use `↑` / `↓` to choose a result, then press `Enter` to switch to that tab or open a saved link. Press `Esc` to clear the search.
 - **Homepages group** pulls Gmail inbox, X home, YouTube, LinkedIn, GitHub homepages into one card
-- **Free memory without closing work** by sleeping eligible inactive tabs
+- **Free memory without closing work** by sleeping eligible inactive tabs. If Chrome declines a request, you can try again for the tabs that stayed awake.
 - **Check system memory** in the header. The snapshot refreshes when you return to Tab Out or click refresh. After Sleep, a brief message shows the change in available memory across your device. Other apps can affect it.
 - **Close a tab** with the × button or a middle click on its title.
-- **Undo the last close** within 10 seconds, including Save & close or one batch of duplicates. Undo reopens the URLs in the background. Unsaved form edits and page state may be lost.
+- **Undo recent actions** one at a time, newest first. Each close, Save & close, Keep or duplicate cleanup has its own 10-second window on this dashboard. A batch counts as one action. Undo reopens the URLs in the background. Unsaved form edits and page state may be lost.
 - **Review** shows extra copies first, then tabs last opened at least seven days ago. Filter suggestions by reason or search by title or URL. Expand **Extra copy** to check which window and tab will stay open. **Keep for 30 days** leaves the page open and hides every copy of its URL from Review. You can undo Keep within 10 seconds.
-- **Inspect duplicates** by clicking the `(2x)` badge to see each copy's window and tab position. Select a copy to jump to it, or clean up a whole group in one click.
+- **Inspect duplicates** by clicking the `(2x)` badge to see each copy's window and tab position. Select a copy to jump to it, or clean up a whole group in one click. Cleanup keeps active tabs in every window, pinned tabs and tabs playing audio. Otherwise it keeps the most recently visited copy by default.
 - **Tab status indicators** show active/background/sleeping states with compact hoverable bars
 - **Preview a tab** by pausing over its title or focusing it with Tab. The preview shows the original title and URL path. Press Esc to dismiss it.
 - **Click any tab to jump to it** across windows, no new tab opened

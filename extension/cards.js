@@ -133,7 +133,7 @@ function chipInputs(tab, showLocation) {
 
 function cardSignature(group, filtered) {
   return JSON.stringify([group.label, group.tabs.map(tab => [
-    ...chipInputs(tab, filtered || expandedCopyUrls.has(tab.url)), canFreeMemoryFromTab(tab),
+    ...chipInputs(tab, filtered || expandedCopyUrls.has(tab.url)), canFreeMemoryFromTab(tab), stableTab(tab), protectedTab(tab),
   ])]);
 }
 
@@ -300,8 +300,10 @@ function renderDomainCard(group, expanded = false, filtered = false) {
   const stableId = getDomainCardId(domain);
 
   // The default view groups exact URLs. Filtered views act on individual tabs.
-  const duplicates = new Map(getDuplicateTabGroups(tabs).map(group => [group.url, group.tabs]));
-  const dupeUrls = [...duplicates.keys()];
+  const groups = getDuplicateTabGroups(tabs);
+  const duplicates = new Map(groups.map(group => [group.url, group.tabs]));
+  const eligible = groups.filter(group => group.extras.length);
+  const dupeUrls = eligible.map(group => group.url);
   const rows = filtered ? tabs : tabs.filter(tab => !duplicates.has(tab.url) || duplicates.get(tab.url)[0] === tab);
   const renderRow = tab => {
     const copies = duplicates.get(tab.url);
@@ -323,7 +325,8 @@ function renderDomainCard(group, expanded = false, filtered = false) {
     );
     let dedup = '';
     if (dupeUrls.length) {
-      const extras = tabs.length - rows.length;
+      const extras = countExtraCopies(eligible);
+      const hasProtected = eligible.some(group => group.extras.length < group.tabs.length - 1);
       const action = `Close ${extras} duplicate${extras === 1 ? '' : 's'}`;
       const tipId = `${stableId}-dedup-tip`;
       dedup = `<span class="dedup-control">
@@ -334,7 +337,7 @@ function renderDomainCard(group, expanded = false, filtered = false) {
         </button>
         <span class="dedup-tooltip" id="${tipId}" role="tooltip" hidden>
           <strong aria-hidden="true">${action}</strong>
-          and keep one copy of each page
+          ${hasProtected ? 'and leave protected tabs open' : 'and keep one copy of each page'}
         </span>
       </span>`;
     }
