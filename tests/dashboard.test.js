@@ -500,6 +500,106 @@ describe('incremental dashboard rendering', () => {
   });
 });
 
+describe('search relevance and keyword highlights', () => {
+  const tabs = [
+    tab({ id: 1, url: 'https://work.test/team/plan?token=hidden#private', title: 'Team board' }),
+    tab({ id: 2, url: 'https://plan.test/home', title: 'Home' }),
+    tab({ id: 3, url: 'https://work.test/1', title: 'Plan ahead' }),
+    tab({ id: 4, url: 'https://work.test/2', title: 'PLAN' }),
+    tab({ id: 5, url: 'https://work.test/1', title: 'Plan ahead' }),
+  ];
+  const ids = document => [...document.querySelectorAll('.search-results-card .page-chip')]
+    .map(row => Number(row.dataset.tabId));
+
+  function setupSearch(document) {
+    const win = document.defaultView;
+    // jsdom implements StaticRange but does not paint CSS highlights.
+    win.CSS = { highlights: new Map() };
+    win.Highlight = Set;
+    const input = document.getElementById('tabSearch');
+    input.focus();
+    return {
+      input,
+      search: value => fireEvent.input(input, { target: { value } }),
+      hits: () => [...(win.CSS.highlights.get('tab-match') || [])].map(range =>
+        range.startContainer.data.slice(range.startOffset, range.endOffset)),
+    };
+  }
+
+  test('ranks exact titles, partial titles, domains and paths, with stable ties and exact Enter targeting', async () => {
+    const { document, chrome } = await loadDashboard({ tabs });
+    const { input, search, hits } = setupSearch(document);
+    search('pLaN');
+    expect(ids(document)).toEqual([4, 3, 5, 2, 1]);
+    expect(hits()).toEqual(['PLAN', 'Plan', 'Plan', 'Plan', 'plan']);
+    expect(document.querySelector('[data-tab-id="1"] .chip-site').textContent).toBe('work.test/team/plan');
+    expect(input.getAttribute('aria-activedescendant')).toBe('search-tab-4');
+    fireEvent.keyDown(input, { key: 'Enter' });
+    await flushAsyncWork();
+    expect(chrome.tabs.update).toHaveBeenCalledExactlyOnceWith(4, { active: true });
+  });
+
+  test('matches all words across fields, reorders reused rows, and clears path context and highlights', async () => {
+    const { document } = await loadDashboard({ tabs });
+    const { input, search, hits } = setupSearch(document);
+    search('plan');
+    const row = document.querySelector('[data-tab-id="1"]');
+    search('team   plan');
+    expect(ids(document)).toEqual([1]);
+    expect(hits()).toEqual(['Team', 'team', 'plan']);
+    search('team');
+    expect(document.querySelector('[data-tab-id="1"]')).toBe(row);
+    expect(row.querySelector('.chip-site').textContent).toBe('Work Test');
+    expect(hits()).toEqual(['Team']);
+    search('plan   WORK');
+    expect(ids(document)).toEqual([3, 4, 5, 1]);
+    search('token');
+    expect(ids(document)).toEqual([1]);
+    expect(row.textContent).not.toContain('hidden');
+    expect(hits()).toEqual([]);
+    search('plan');
+    fireEvent.keyDown(input, { key: 'Escape' });
+    expect(hits()).toEqual([]);
+    expect(document.querySelector('.domain-card')).toBeTruthy();
+  });
+
+  test('treats punctuation as literal text and highlights all occurrences without rewriting the title', async () => {
+    const title = '周报 [A+B] <b> 周报';
+    const { document } = await loadDashboard({ tabs: [tab({ id: 1, url: 'https://work.test/', title })] });
+    const { search, hits } = setupSearch(document);
+    search('周报 [a+b] <b>');
+    expect(hits()).toEqual(['周报', '周报', '[A+B]', '<b>']);
+    const text = document.querySelector('.search-results-card .chip-text');
+    expect(text.textContent).toBe(title);
+    expect(text.querySelector('b')).toBeNull();
+    search('no match');
+    expect(hits()).toEqual([]);
+  });
+
+  test('ranks Saved groups by their strongest match and isolates archive highlights', async () => {
+    const deferred = [
+      { id: 'a', title: 'Plan notes', url: 'https://docs.test/1' },
+      { id: 'b', title: 'Plan ahead', url: 'https://docs.test/2' },
+      { id: 'c', title: 'Plan', url: 'https://work.test/1' },
+      { id: 'd', title: 'Old Plan', url: 'https://old.test/', completed: true },
+    ].map(item => ({ ...item, savedAt: reviewNow.toISOString() }));
+    const { document } = await loadDashboard({ tabs, deferred });
+    const { search, hits } = setupSearch(document);
+    search('plan');
+    fireEvent.click(document.querySelector('[data-filter="saved"]'));
+    await flushAsyncWork();
+    expect(document.querySelectorAll('.saved-card')).toHaveLength(2);
+    expect(document.querySelector('.deferred-item').dataset.deferredId).toBe('c');
+    expect(hits()).toEqual(['Plan', 'Plan', 'Plan']);
+    search('');
+    fireEvent.click(document.getElementById('archiveToggle'));
+    fireEvent.input(document.getElementById('archiveSearch'), { target: { value: 'old' } });
+    expect(hits()).toEqual(['Old']);
+    fireEvent.click(document.querySelector('[data-filter="open"]'));
+    expect(hits()).toEqual([]);
+  });
+});
+
 describe('keyboard search navigation', () => {
   const url = 'https://work.test/notes';
   const tabs = [

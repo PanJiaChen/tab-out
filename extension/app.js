@@ -164,6 +164,7 @@ function renderOpenTabsView() {
     parkedGrid = null;
     renderDomainCards(container, tabs);
   }
+  highlightSearch(container, '.chip-text, .chip-site', query);
   syncSearchSelection();
 }
 

@@ -3,7 +3,7 @@
 const tabSearch = document.getElementById('tabSearch');
 
 const {
-  getTabSearchQuery, getTabSearchResults, renderTabSearchResults, syncSearchSelection, clearSearch
+  getTabSearchQuery, getTabSearchResults, highlightSearch, renderTabSearchResults, syncSearchSelection, clearSearch
 } = (() => {
   function getTabSearchQuery() {
     return tabSearch.value.trim();
@@ -13,25 +13,88 @@ const {
     return query.toLocaleLowerCase().split(/\s+/).filter(Boolean);
   }
 
-  // Titles and URLs are immutable within one Chrome or saved-list snapshot.
-  const searchTextCache = new WeakMap();
+  // A fresh Chrome or saved-list snapshot gives each tab a new identity.
+  const searchFields = new WeakMap();
 
-  function getTabSearchText(tab) {
-    if (searchTextCache.has(tab)) return searchTextCache.get(tab);
-    let domain = '';
-    try { domain = new URL(tab.url).hostname; } catch {}
-    const text = [tab.title || '', tab.url || '', domain].join(' ').toLocaleLowerCase();
-    searchTextCache.set(tab, text);
-    return text;
+  function getSearchFields(tab) {
+    if (!searchFields.has(tab)) {
+      const url = tab.url || '';
+      let parsed;
+      try { parsed = new URL(url); } catch {}
+      searchFields.set(tab, {
+        title: tab.title && tab.title !== url ? tab.title.trim().toLocaleLowerCase() : '',
+        domain: parsed?.hostname.toLocaleLowerCase() || '',
+        path: parsed?.protocol === 'https:' || parsed?.protocol === 'http:' ? parsed.pathname : '',
+        url: url.toLocaleLowerCase(),
+      });
+    }
+    return searchFields.get(tab);
   }
 
   function getTabSearchResults(query, tabs) {
     const terms = getTabSearchTerms(query);
-    if (terms.length === 0) return [];
-    return tabs.filter(tab => {
-      const searchableText = getTabSearchText(tab);
-      return terms.every(term => searchableText.includes(term));
-    });
+    if (!terms.length) return [];
+    const phrase = terms.join(' ');
+    const uniqueTerms = [...new Set(terms)];
+    const matches = [];
+    nextTab: for (const tab of tabs) {
+      const { title, domain, url } = getSearchFields(tab);
+      let titleHits = 0;
+      let domainHits = 0;
+      for (const term of uniqueTerms) {
+        if (title.includes(term)) titleHits++;
+        else if (domain.includes(term)) domainHits++;
+        else if (!url.includes(term)) continue nextTab;
+      }
+      matches.push({ tab, exact: title === phrase, titleHits, domainHits });
+    }
+    // Stable ties keep same-URL copies in their original window and tab order.
+    matches.sort((a, b) => b.exact - a.exact || b.titleHits - a.titleHits || b.domainHits - a.domainHits);
+    return matches.map(match => match.tab);
+  }
+
+  // Paint ranges on existing text nodes so typing never replaces links, changes
+  // accessible names or parses query text as HTML.
+  function highlightSearch(root, selector, query) {
+    if (!globalThis.CSS?.highlights) return;
+    CSS.highlights.delete('tab-match');
+    const terms = getTabSearchTerms(query);
+    if (!terms.length || !root.querySelector(selector)) return;
+    const matches = new Highlight();
+    const patterns = [...new Set(terms)].map(term =>
+      new RegExp(term.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'giu'));
+    for (const element of root.querySelectorAll(selector)) {
+      const walker = document.createTreeWalker(element, NodeFilter.SHOW_TEXT);
+      for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+        for (const pattern of patterns) {
+          for (const match of node.data.matchAll(pattern)) {
+            matches.add(new StaticRange({
+              startContainer: node, startOffset: match.index,
+              endContainer: node, endOffset: match.index + match[0].length,
+            }));
+          }
+        }
+      }
+    }
+    if (matches.size) CSS.highlights.set('tab-match', matches);
+  }
+
+  // A compact label such as "PR #248" can hide the matching URL path.
+  // Reuse the site line and never surface credentials, query strings or fragments.
+  function searchSiteLabel(entry, terms) {
+    const { tab, label, site } = entry;
+    const hidden = terms.filter(term => !label.includes(term) && !site.toLocaleLowerCase().includes(term));
+    if (!hidden.length) return site;
+    const { domain, path } = getSearchFields(tab);
+    const address = domain + path;
+    const lower = address.toLocaleLowerCase();
+    const term = hidden.find(word => !domain.includes(word) && lower.includes(word));
+    if (!term) return hidden.some(word => domain.includes(word)) ? domain : site;
+    if (address.length <= 28) return address;
+    const index = lower.indexOf(term);
+    const start = index < 14 ? 0 : Math.max(index - 8, address.lastIndexOf('/', index));
+    const end = index + term.length + 12;
+    return (start ? '…' : '') + address.slice(start, end) + (end < address.length ? '…' : '');
   }
 
   const searchRows = new WeakMap();
@@ -62,6 +125,7 @@ const {
     const label = `${matches.length} match${matches.length !== 1 ? 'es' : ''}`;
     if (badge.textContent !== label) badge.textContent = label;
 
+    const terms = getTabSearchTerms(query);
     const counts = new Map();
     for (const tab of matches) counts.set(tab.url, (counts.get(tab.url) || 0) + 1);
     const previous = searchRows.get(list) || new Map();
@@ -78,9 +142,14 @@ const {
           entry.tab = tab;
         } else {
           template.innerHTML = renderTabChip(tab, tab.host, count, { showDomain: true });
-          entry = { tab, count, signature, row: template.content.firstElementChild };
+          const row = template.content.firstElementChild;
+          const siteNode = row.querySelector('.chip-site');
+          const label = row.querySelector('.chip-text').textContent.toLocaleLowerCase();
+          entry = { tab, count, signature, row, label, siteNode, site: siteNode.textContent };
         }
       }
+      const site = searchSiteLabel(entry, terms);
+      if (entry.siteNode.textContent !== site) entry.siteNode.textContent = site;
       next.set(tab.id, entry);
     }
     for (const [id, entry] of previous) {
@@ -225,6 +294,6 @@ const {
   });
 
   return {
-    getTabSearchQuery, getTabSearchResults, renderTabSearchResults, syncSearchSelection, clearSearch
+    getTabSearchQuery, getTabSearchResults, highlightSearch, renderTabSearchResults, syncSearchSelection, clearSearch
   };
 })();

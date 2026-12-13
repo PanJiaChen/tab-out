@@ -76,7 +76,10 @@ function renderTabChip(tab, groupDomain, count = 1, { showDomain = false, filter
   const faviconUrl = localFaviconUrl(tab.url);
   const inlineCopy = copyIndex !== undefined;
   const copy = (inlineCopy || filtered || showDomain) && count > 1;
-  const metadata = [showDomain && friendlyDomain(tab.host), copy && tabLocation(tab)].filter(Boolean);
+  const metadata = [
+    showDomain && `<span class="chip-site">${escapeHtml(friendlyDomain(tab.host))}</span>`,
+    copy && escapeHtml(tabLocation(tab)),
+  ].filter(Boolean);
   const tooltip = [tab.title !== tab.url && tab.title, tab.url];
   if (copy) tooltip.push(tabLocation(tab));
   const safeUrl = escapeHtml(tab.url);
@@ -93,7 +96,7 @@ function renderTabChip(tab, groupDomain, count = 1, { showDomain = false, filter
       </span>
       <span class="chip-title-block">
         <span class="chip-text">${port ? `<small>${port}</small> ` : ''}${safeTitle}</span>
-        ${metadata.length ? `<span class="chip-domain">${escapeHtml(metadata.join(' · '))}</span>` : ''}
+        ${metadata.length ? `<span class="chip-domain">${metadata.join(' · ')}</span>` : ''}
       </span>
     </button>
     ${toggle ? `<button class="chip-dupe-badge" type="button" data-action="toggle-copies" aria-expanded="${inlineCopy}" title="${toggleLabel}" aria-label="${toggleLabel} of ${safeTitle}">(${count}x)</button>` : ''}

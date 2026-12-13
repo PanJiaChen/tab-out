@@ -113,7 +113,9 @@ const {
         : query ? 'No saved tabs match your search.' : 'No saved tabs.';
     } else {
       const columns = makeColumns(list);
-      const groups = groupTabs(items.map(item => ({ ...item, host: getTabHost(item.url) || 'other' })));
+      const groups = groupTabs(items.map((item, rank) => ({ ...item, rank, host: getTabHost(item.url) || 'other' })));
+      // Keep Saved grouped, with the best result in the first card.
+      if (query) groups.sort((a, b) => a.tabs[0].rank - b.tabs[0].rank);
       groups.forEach((group, i) => {
         const name = group.domain === '__landing-pages__' ? 'Homepages' : group.label || friendlyDomain(group.domain);
         columns[i % columns.length].insertAdjacentHTML('beforeend', `
@@ -130,6 +132,7 @@ const {
     const archive = document.getElementById('deferredArchive');
     archive.style.display = savedTabs.archived.length && !query ? 'block' : 'none';
     document.getElementById('archiveCount').textContent = `(${savedTabs.archived.length})`;
+    highlightSearch(list, '.deferred-title, .deferred-meta span:first-child', query);
     if (!query) renderArchiveList();
     syncSearchSelection();
   }
@@ -138,8 +141,9 @@ const {
     if (!document.getElementById('archiveToggle').classList.contains('open')) return;
     const query = document.getElementById('archiveSearch').value.trim();
     const items = query ? getTabSearchResults(query, savedTabs.archived) : savedTabs.archived;
-    document.getElementById('archiveList').innerHTML = items.map(renderArchiveItem).join('')
-      || '<div class="deferred-empty">No results</div>';
+    const list = document.getElementById('archiveList');
+    list.innerHTML = items.map(renderArchiveItem).join('') || '<div class="deferred-empty">No results</div>';
+    highlightSearch(list, '.archive-item-title', query);
   }
 
   function savedLinkUrl(url) {
@@ -235,6 +239,7 @@ const {
     e.currentTarget.setAttribute('aria-expanded', String(expanded));
     document.getElementById('archiveBody').style.display = expanded ? 'block' : 'none';
     if (expanded) renderArchiveList();
+    else globalThis.CSS?.highlights?.delete('tab-match');
   });
 
   document.getElementById('archiveSearch').addEventListener('input', renderArchiveList);

@@ -37,7 +37,7 @@ A point-in-time reading of device-wide physical memory from `chrome.system.memor
 _Avoid_: Chrome memory, browser memory, tab memory
 
 **Tab Search**:
-A local search over titles, URLs, and domains in the selected filter, including rows in collapsed groups. Every space-separated term must occur in the metadata, ignoring case. Search never reads page-body text.
+A local search over titles, URLs, and domains in the selected filter, including rows in collapsed groups. Every space-separated term must occur in the metadata, ignoring case. Search never reads page-body text. Rank exact titles first, then the number of distinct terms in the title and then the domain. Preserve source order on ties. Saved groups follow their best match. Highlight visible matches in place. Path previews exclude credentials, query strings and fragments.
 _Avoid_: full-text search, webpage content search, history search
 
 **Search Result Mode**:

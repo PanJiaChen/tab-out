@@ -25,7 +25,7 @@ The agent will walk you through it. Takes about 1 minute.
 ## Features
 
 - **See all your tabs at a glance** on a clean grid, grouped by domain
-- **Find a tab** with `⌘K` / `Ctrl+K`. Type part of a title or URL, use `↑` / `↓` to choose a result, then press `Enter` to switch to that tab or open a saved link. Press `Esc` to clear the search.
+- **Find a tab** with `⌘K` / `Ctrl+K`. Type words from a title or URL. Exact titles come first, followed by partial titles, domains and URLs. Matching text is highlighted. Use `↑` / `↓` to choose a result, then press `Enter` to switch to that tab or open a saved link. Press `Esc` to clear the search.
 - **Homepages group** pulls Gmail inbox, X home, YouTube, LinkedIn, GitHub homepages into one card
 - **Free memory without closing work** by sleeping eligible inactive tabs
 - **Check system memory** in the header. Refresh the snapshot to see used, available, and total memory across your device.

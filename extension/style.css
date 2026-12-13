@@ -558,6 +558,11 @@ html { scroll-padding-top: var(--head-height, 172px); }
   display: inline-flex;
 }
 
+::highlight(tab-match) {
+  background-color: color-mix(in srgb, var(--accent-amber) 24%, transparent);
+  color: var(--ink);
+}
+
 .search-results-card .page-chip.is-search-current,
 .saved-card .deferred-item.is-search-current {
   background: rgba(200, 113, 58, 0.1);
