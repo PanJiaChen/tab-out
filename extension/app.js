@@ -36,7 +36,7 @@ function initializeMast() {
 }
 
 function renderPlayingTabs() {
-  const tabs = openTabs.filter(tab => tab.audible && !tab.mutedInfo?.muted);
+  const tabs = openTabs.filter(tab => !tab.isTabOut && tab.audible && !tab.mutedInfo?.muted);
   const list = document.getElementById('playingTabList');
   const existing = new Map(Array.from(list.children, button => [Number(button.dataset.tabId), button]));
   const windowIds = [...new Set(tabs.map(tab => tab.windowId))];

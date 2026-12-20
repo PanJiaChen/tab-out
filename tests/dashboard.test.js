@@ -1751,6 +1751,24 @@ describe('live tab updates', () => {
 describe('Now playing', () => {
   const player = tab({ id: 10, title: 'Radio', url: 'https://radio.test/live', index: 0, audible: true });
 
+  test('ignores Tab Out sound effects without hiding other audible tabs', async () => {
+    vi.useFakeTimers();
+    const dashboard = tab({ id: 1, title: 'Tab Out', url: 'chrome://newtab/', active: true });
+    const { document, setTabs, tabListeners } = await loadDashboard({ tabs: [dashboard] });
+    const strip = document.getElementById('playingTabs');
+    const sounding = { ...dashboard, audible: true };
+    setTabs([sounding]);
+    tabListeners.onUpdated(dashboard.id, { audible: true }, sounding);
+    await vi.advanceTimersByTimeAsync(100);
+    expect(strip.hidden).toBe(true);
+
+    setTabs([sounding, { ...sounding, id: 2, windowId: 2, url: extensionUrl },
+      { ...player, title: 'Tab Out' }]);
+    tabListeners.onCreated(player);
+    await vi.advanceTimersByTimeAsync(100);
+    expect(within(strip).getAllByRole('button').map(button => button.dataset.tabId)).toEqual(['10']);
+  });
+
   test('shows each audible, unmuted copy and focuses the chosen tab and window', async () => {
     const { document, chrome } = await loadDashboard({ tabs: [
       player,
